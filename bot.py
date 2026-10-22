@@ -5,16 +5,20 @@ This file only sets up the basics for now:
 - registers the /ping, /join, /leave, /play, /pause, /resume and /stop slash
   commands to that one server so they show up instantly
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
+- songs requested while something is already playing wait in a queue and play
+  automatically one after another
 """
 
 import asyncio
 import os
 import sys
+from dataclasses import dataclass
 from urllib.parse import urlparse
 
 import discord
 import yt_dlp
 from discord import app_commands
+from discord.abc import Messageable
 from dotenv import load_dotenv
 
 # Load DISCORD_TOKEN and GUILD_ID from the .env file that sits next to this script.
@@ -85,6 +89,32 @@ class MusicBot(discord.Client):
 bot = MusicBot()
 
 
+@dataclass
+class Song:
+    """A YouTube URL waiting to play, and the text channel that requested it."""
+
+    url: str
+    channel: Messageable
+
+
+# One list of waiting songs per server, stored by the server's ID.
+song_queues: dict[int, list[Song]] = {}
+
+# Every playback gets a unique token. The audio callback keeps a copy, so it
+# can tell whether it is still the current song or an old one that was stopped.
+current_playbacks: dict[int, object] = {}
+
+
+def clear_playback_state(guild: discord.Guild) -> None:
+    """Forget the current song and queue for this server.
+
+    Removing the token makes the old audio callback return early, so a manual
+    stop does not start another song or announce that the queue finished.
+    """
+    current_playbacks.pop(guild.id, None)
+    song_queues.pop(guild.id, None)
+
+
 @bot.tree.command(
     name="ping",
     description="Check whether the bot is online.",
@@ -132,6 +162,7 @@ async def join(interaction: discord.Interaction) -> None:
             return
 
         # It is somewhere else, so move it to the user's channel.
+        clear_playback_state(guild)
         await existing_client.disconnect(force=True)
 
     try:
@@ -166,6 +197,10 @@ async def leave(interaction: discord.Interaction) -> None:
         channel_name = voice_client.channel.name
     else:
         channel_name = "the voice channel"
+
+    # Forget the queue and invalidate the current song before disconnecting,
+    # so the audio callback does not try to continue playback afterwards.
+    clear_playback_state(guild)
 
     try:
         await voice_client.disconnect()
@@ -224,6 +259,105 @@ def extract_audio_url(url: str) -> str:
     return info["url"]
 
 
+async def send_channel_message(channel: Messageable, message: str) -> None:
+    """Send a message, but never let a failed send break playback."""
+    try:
+        await channel.send(message)
+    except Exception as error:
+        print(f"Could not send a message to the text channel: {error}")
+
+
+def start_playback(
+    guild: discord.Guild,
+    voice_client: discord.VoiceClient,
+    audio_url: str,
+    song: Song,
+) -> None:
+    """Start one song and attach the callback that continues the queue."""
+    source = discord.FFmpegPCMAudio(audio_url, **FFMPEG_OPTIONS)
+    token = object()
+    current_playbacks[guild.id] = token
+
+    try:
+        voice_client.play(
+            source,
+            after=lambda error: schedule_song_finished(
+                guild, voice_client, song, token, error
+            ),
+        )
+    except Exception:
+        # Playback did not start, so this token must not stay registered.
+        if current_playbacks.get(guild.id) is token:
+            current_playbacks.pop(guild.id, None)
+        raise
+
+
+def schedule_song_finished(
+    guild: discord.Guild,
+    voice_client: discord.VoiceClient,
+    song: Song,
+    token: object,
+    error: Exception | None,
+) -> None:
+    """Hand a finished song from discord.py's audio thread to asyncio.
+
+    The audio callback runs on a separate thread, where Discord coroutine
+    operations cannot be called directly. run_coroutine_threadsafe puts the
+    work on the bot's own event loop instead.
+    """
+    asyncio.run_coroutine_threadsafe(
+        handle_song_finished(guild, voice_client, song, token, error),
+        bot.loop,
+    )
+
+
+async def handle_song_finished(
+    guild: discord.Guild,
+    voice_client: discord.VoiceClient,
+    finished_song: Song,
+    token: object,
+    error: Exception | None,
+) -> None:
+    """Play the next queued song, or announce that the queue is finished."""
+    # /stop, /leave, /join or a newer /play has replaced this playback.
+    if current_playbacks.get(guild.id) is not token:
+        return
+
+    current_playbacks.pop(guild.id, None)
+
+    if error is not None:
+        print(f"Playback error: {error}")
+        await send_channel_message(
+            finished_song.channel,
+            f"A song stopped unexpectedly: {error}",
+        )
+
+    # Do not continue if the bot was disconnected or moved to another channel.
+    if guild.voice_client is not voice_client or not voice_client.is_connected():
+        return
+
+    queue = song_queues.setdefault(guild.id, [])
+
+    # Keep trying until a queued song starts successfully.
+    while queue:
+        next_song = queue.pop(0)
+        try:
+            audio_url = await asyncio.to_thread(extract_audio_url, next_song.url)
+            start_playback(guild, voice_client, audio_url, next_song)
+        except Exception as next_error:
+            await send_channel_message(
+                next_song.channel,
+                f"I could not play a queued song and skipped it: {next_error}",
+            )
+            continue
+        return
+
+    await send_channel_message(
+        finished_song.channel,
+        "The queue has finished! Add more songs with /play.",
+    )
+
+
 @bot.tree.command(
     name="play",
     description="Play a YouTube video in your voice channel.",
@@ -252,14 +386,17 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         )
         return
 
-    # Only one song at a time for now, so do not start a second one.
+    # If something is already playing (or paused), add this URL to the queue
+    # instead of rejecting it. Queue position 1 is the next song to play.
     voice_client = guild.voice_client
     if voice_client is not None and (
         voice_client.is_playing() or voice_client.is_paused()
     ):
+        queue = song_queues.setdefault(guild.id, [])
+        queue.append(Song(url=url, channel=interaction.channel))
         await interaction.response.send_message(
-            "I am already playing audio. Wait for it to finish, or use "
-            "`/leave` to stop it."
+            f"Added the song to the queue at position {len(queue)}.",
+            ephemeral=True,
         )
         return
 
@@ -290,9 +427,13 @@ async def play(interaction: discord.Interaction, url: str) -> None:
     # FFmpegPCMAudio starts FFmpeg, which turns the stream into the PCM audio
     # that discord.py sends to the voice channel.
     try:
-        source = discord.FFmpegPCMAudio(audio_url, **FFMPEG_OPTIONS)
-        voice_client.play(source)
-    except discord.DiscordException as error:
+        start_playback(
+            guild,
+            voice_client,
+            audio_url,
+            Song(url=url, channel=interaction.channel),
+        )
+    except Exception as error:
         await interaction.followup.send(f"I could not play that audio: {error}")
         return
 
@@ -381,10 +522,17 @@ async def stop(interaction: discord.Interaction) -> None:
         await interaction.response.send_message("Nothing is playing right now.")
         return
 
+    # Invalidate the current playback before stopping. The after callback then
+    # knows this was a manual stop, so it will not play the next song or
+    # announce that the queue finished.
+    if interaction.guild is not None:
+        clear_playback_state(interaction.guild)
+
     # stop() also closes the FFmpeg audio source; the bot stays in voice.
     voice_client.stop()
     await interaction.response.send_message(
-        "Stopped the audio. I am still connected to the voice channel."
+        "Stopped the audio and cleared the queue. "
+        "I am still connected to the voice channel."
     )
 
 
