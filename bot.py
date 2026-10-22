@@ -2,8 +2,8 @@
 
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
-- registers the /ping, /join, /leave and /play slash commands to that one server
-  so they show up instantly
+- registers the /ping, /join, /leave, /play, /pause, /resume and /stop slash
+  commands to that one server so they show up instantly
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 """
 
@@ -297,6 +297,95 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         return
 
     await interaction.followup.send("Playing the requested YouTube video.")
+
+
+async def get_voice_client(
+    interaction: discord.Interaction,
+) -> discord.VoiceClient | None:
+    """Return the bot's voice client, or reply with an error and return None.
+
+    /pause, /resume and /stop all need the same checks, so they share this.
+    """
+    if interaction.guild is None:
+        await interaction.response.send_message("This command only works in a server.")
+        return None
+
+    voice_client = interaction.guild.voice_client
+    if voice_client is None:
+        await interaction.response.send_message(
+            "I am not connected to a voice channel."
+        )
+        return None
+
+    return voice_client
+
+
+@bot.tree.command(
+    name="pause",
+    description="Pause the audio that is currently playing.",
+    guild=GUILD,
+)
+async def pause(interaction: discord.Interaction) -> None:
+    """Pause the current song."""
+    voice_client = await get_voice_client(interaction)
+    if voice_client is None:
+        return
+
+    if voice_client.is_paused():
+        await interaction.response.send_message("The audio is already paused.")
+        return
+
+    if not voice_client.is_playing():
+        await interaction.response.send_message("Nothing is playing right now.")
+        return
+
+    voice_client.pause()
+    await interaction.response.send_message("Paused the audio.")
+
+
+@bot.tree.command(
+    name="resume",
+    description="Resume the audio that is paused.",
+    guild=GUILD,
+)
+async def resume(interaction: discord.Interaction) -> None:
+    """Resume the paused song."""
+    voice_client = await get_voice_client(interaction)
+    if voice_client is None:
+        return
+
+    if voice_client.is_playing():
+        await interaction.response.send_message("The audio is already playing.")
+        return
+
+    if not voice_client.is_paused():
+        await interaction.response.send_message("Nothing is playing right now.")
+        return
+
+    voice_client.resume()
+    await interaction.response.send_message("Resumed the audio.")
+
+
+@bot.tree.command(
+    name="stop",
+    description="Stop the current audio without leaving the voice channel.",
+    guild=GUILD,
+)
+async def stop(interaction: discord.Interaction) -> None:
+    """Stop the current song and let discord.py clean up the audio source."""
+    voice_client = await get_voice_client(interaction)
+    if voice_client is None:
+        return
+
+    if not voice_client.is_playing() and not voice_client.is_paused():
+        await interaction.response.send_message("Nothing is playing right now.")
+        return
+
+    # stop() also closes the FFmpeg audio source; the bot stays in voice.
+    voice_client.stop()
+    await interaction.response.send_message(
+        "Stopped the audio. I am still connected to the voice channel."
+    )
 
 
 if __name__ == "__main__":
