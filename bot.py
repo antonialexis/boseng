@@ -2,17 +2,18 @@
 
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
-- registers the /ping, /join and /leave slash commands to that one server
+- registers the /ping, /join, /leave and /play slash commands to that one server
   so they show up instantly
-
-Music features will be added later.
+- /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 """
 
 import asyncio
 import os
 import sys
+from urllib.parse import urlparse
 
 import discord
+import yt_dlp
 from discord import app_commands
 from dotenv import load_dotenv
 
@@ -173,6 +174,129 @@ async def leave(interaction: discord.Interaction) -> None:
         return
 
     await interaction.response.send_message(f"Left **{channel_name}**.")
+
+
+# Options for yt-dlp. "bestaudio/best" asks for the best audio-only stream,
+# and noplaylist keeps a video that is part of a playlist to just that video.
+YTDL_OPTIONS = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+}
+
+# Options for FFmpeg. These keep a streamed connection alive and skip video.
+FFMPEG_OPTIONS = {
+    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn",
+}
+
+
+def is_youtube_url(url: str) -> bool:
+    """Return True if the text looks like a YouTube video link."""
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+
+    youtube_hosts = (
+        "youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+    )
+    return parsed.scheme in ("http", "https") and host in youtube_hosts
+
+
+def extract_audio_url(url: str) -> str:
+    """Ask yt-dlp for a direct audio stream URL.
+
+    Talking to YouTube can take a few seconds and blocks while it waits, so
+    /play calls this function with asyncio.to_thread instead of running it
+    directly on the bot's event loop.
+    """
+    with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    if not info or not info.get("url"):
+        raise ValueError("yt-dlp did not return an audio stream for this URL.")
+
+    return info["url"]
+
+
+@bot.tree.command(
+    name="play",
+    description="Play a YouTube video in your voice channel.",
+    guild=GUILD,
+)
+@app_commands.describe(url="A full YouTube video URL, like https://youtu.be/...")
+async def play(interaction: discord.Interaction, url: str) -> None:
+    """Play the audio of a single YouTube video."""
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("`/play` only works in a server.")
+        return
+
+    # Reject anything that is clearly not a YouTube link before doing any work.
+    if not is_youtube_url(url):
+        await interaction.response.send_message(
+            "That does not look like a YouTube link. Please paste a full video "
+            "URL, for example `https://www.youtube.com/watch?v=dQw4w9WgXcQ`."
+        )
+        return
+
+    voice_state = interaction.user.voice
+    if voice_state is None or voice_state.channel is None:
+        await interaction.response.send_message(
+            "You need to be in a voice channel before you can use `/play`."
+        )
+        return
+
+    # Only one song at a time for now, so do not start a second one.
+    voice_client = guild.voice_client
+    if voice_client is not None and (
+        voice_client.is_playing() or voice_client.is_paused()
+    ):
+        await interaction.response.send_message(
+            "I am already playing audio. Wait for it to finish, or use "
+            "`/leave` to stop it."
+        )
+        return
+
+    channel = voice_state.channel
+
+    # Fetching the audio stream takes a few seconds, so answer the command now
+    # and send the real result afterwards with interaction.followup.
+    await interaction.response.defer()
+
+    try:
+        audio_url = await asyncio.to_thread(extract_audio_url, url)
+    except (yt_dlp.utils.YoutubeDLError, ValueError) as error:
+        await interaction.followup.send(f"I could not get that video's audio: {error}")
+        return
+
+    # Join the user's channel, or move there if the bot is already elsewhere.
+    voice_client = guild.voice_client
+    try:
+        if voice_client is None:
+            voice_client = await channel.connect()
+        elif voice_client.channel is None or voice_client.channel.id != channel.id:
+            await voice_client.disconnect(force=True)
+            voice_client = await channel.connect()
+    except (discord.DiscordException, asyncio.TimeoutError) as error:
+        await interaction.followup.send(f"I could not join that voice channel: {error}")
+        return
+
+    # FFmpegPCMAudio starts FFmpeg, which turns the stream into the PCM audio
+    # that discord.py sends to the voice channel.
+    try:
+        source = discord.FFmpegPCMAudio(audio_url, **FFMPEG_OPTIONS)
+        voice_client.play(source)
+    except discord.DiscordException as error:
+        await interaction.followup.send(f"I could not play that audio: {error}")
+        return
+
+    await interaction.followup.send("Playing the requested YouTube video.")
 
 
 if __name__ == "__main__":
