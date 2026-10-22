@@ -2,11 +2,13 @@
 
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
-- registers a /ping slash command to that one server so it shows up instantly
+- registers the /ping, /join and /leave slash commands to that one server
+  so they show up instantly
 
 Music features will be added later.
 """
 
+import asyncio
 import os
 import sys
 
@@ -90,6 +92,87 @@ bot = MusicBot()
 async def ping(interaction: discord.Interaction) -> None:
     """Reply with a simple pong message."""
     await interaction.response.send_message("Pong! The bot is online.")
+
+
+@bot.tree.command(
+    name="join",
+    description="Ask the bot to join the voice channel you are in.",
+    guild=GUILD,
+)
+async def join(interaction: discord.Interaction) -> None:
+    """Connect the bot to the voice channel the user is currently in."""
+    # A slash command can also be used in a text channel, so first check that
+    # the user is actually in a voice channel right now.
+    voice_state = interaction.user.voice
+    if voice_state is None or voice_state.channel is None:
+        await interaction.response.send_message(
+            "You need to be in a voice channel before you can use `/join`."
+        )
+        return
+
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("`/join` only works in a server.")
+        return
+
+    channel = voice_state.channel
+
+    # Joining can take a few seconds, so answer the command early (defer) and
+    # send the real message afterwards with interaction.followup.
+    await interaction.response.defer()
+
+    # The bot may already be connected, for example to a different channel.
+    existing_client = guild.voice_client
+    if existing_client is not None:
+        if existing_client.channel is not None and existing_client.channel.id == channel.id:
+            await interaction.followup.send(
+                f"I am already connected to **{channel.name}**."
+            )
+            return
+
+        # It is somewhere else, so move it to the user's channel.
+        await existing_client.disconnect(force=True)
+
+    try:
+        await channel.connect()
+    except (discord.ClientException, discord.HTTPException, asyncio.TimeoutError) as error:
+        await interaction.followup.send(f"I could not join that voice channel: {error}")
+        return
+
+    await interaction.followup.send(f"Joined **{channel.name}**.")
+
+
+@bot.tree.command(
+    name="leave",
+    description="Ask the bot to leave the voice channel.",
+    guild=GUILD,
+)
+async def leave(interaction: discord.Interaction) -> None:
+    """Disconnect the bot from the voice channel it is in."""
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("`/leave` only works in a server.")
+        return
+
+    voice_client = guild.voice_client
+    if voice_client is None:
+        await interaction.response.send_message("I am not connected to a voice channel.")
+        return
+
+    # Remember the name before disconnecting, because after that the channel
+    # information is no longer available.
+    if voice_client.channel is not None:
+        channel_name = voice_client.channel.name
+    else:
+        channel_name = "the voice channel"
+
+    try:
+        await voice_client.disconnect()
+    except discord.ClientException as error:
+        await interaction.response.send_message(f"I could not leave that voice channel: {error}")
+        return
+
+    await interaction.response.send_message(f"Left **{channel_name}**.")
 
 
 if __name__ == "__main__":
