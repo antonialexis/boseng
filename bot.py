@@ -2,8 +2,8 @@
 
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
-- registers the /ping, /join, /leave, /play, /pause, /resume and /stop slash
-  commands to that one server so they show up instantly
+- registers the /ping, /join, /leave, /play, /queue, /pause, /resume and /stop
+  slash commands to that one server so they show up instantly
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 - songs requested while something is already playing wait in a queue and play
   automatically one after another
@@ -104,6 +104,9 @@ song_queues: dict[int, list[Song]] = {}
 # can tell whether it is still the current song or an old one that was stopped.
 current_playbacks: dict[int, object] = {}
 
+# The song that is currently playing, stored by server ID for /queue.
+current_songs: dict[int, Song] = {}
+
 
 def clear_playback_state(guild: discord.Guild) -> None:
     """Forget the current song and queue for this server.
@@ -112,6 +115,7 @@ def clear_playback_state(guild: discord.Guild) -> None:
     stop does not start another song or announce that the queue finished.
     """
     current_playbacks.pop(guild.id, None)
+    current_songs.pop(guild.id, None)
     song_queues.pop(guild.id, None)
 
 
@@ -277,6 +281,7 @@ def start_playback(
     source = discord.FFmpegPCMAudio(audio_url, **FFMPEG_OPTIONS)
     token = object()
     current_playbacks[guild.id] = token
+    current_songs[guild.id] = song
 
     try:
         voice_client.play(
@@ -289,6 +294,7 @@ def start_playback(
         # Playback did not start, so this token must not stay registered.
         if current_playbacks.get(guild.id) is token:
             current_playbacks.pop(guild.id, None)
+            current_songs.pop(guild.id, None)
         raise
 
 
@@ -324,6 +330,7 @@ async def handle_song_finished(
         return
 
     current_playbacks.pop(guild.id, None)
+    current_songs.pop(guild.id, None)
 
     if error is not None:
         print(f"Playback error: {error}")
@@ -356,6 +363,78 @@ async def handle_song_finished(
         finished_song.channel,
         "The queue has finished! Add more songs with /play.",
     )
+
+
+DISCORD_MESSAGE_LIMIT = 2000
+
+
+def split_message(text: str, limit: int = DISCORD_MESSAGE_LIMIT) -> list[str]:
+    """Split a long message into chunks that fit Discord's limit."""
+    if len(text) <= limit:
+        return [text]
+
+    parts: list[str] = []
+    current = ""
+    for line in text.split("\n"):
+        candidate = current + line + "\n" if current else line + "\n"
+        if len(candidate) > limit:
+            if current:
+                parts.append(current.rstrip())
+                current = line + "\n"
+            else:
+                parts.append(line[:limit])
+                current = line[limit:] + "\n"
+        else:
+            current = candidate
+
+    if current.rstrip():
+        parts.append(current.rstrip())
+    return parts or [text[:limit]]
+
+
+@bot.tree.command(
+    name="queue",
+    description="Show the songs waiting to play on this server.",
+    guild=GUILD,
+)
+async def queue(interaction: discord.Interaction) -> None:
+    """Display the currently playing song and the waiting queue."""
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "`/queue` only works in a server.", ephemeral=True
+        )
+        return
+
+    guild = interaction.guild
+    now_playing = current_songs.get(guild.id)
+    queue_list = song_queues.get(guild.id, [])
+
+    if now_playing is None and not queue_list:
+        await interaction.response.send_message(
+            "There are no songs waiting. Add one with /play.",
+            ephemeral=True,
+        )
+        return
+
+    lines: list[str] = []
+    if now_playing is not None:
+        lines.append("**Now playing:**")
+        lines.append(f"- {now_playing.url}")
+        lines.append("")
+
+    if queue_list:
+        lines.append("**Up next:**")
+        for idx, song in enumerate(queue_list, start=1):
+            lines.append(f"{idx}. {song.url}")
+    else:
+        lines.append("The queue is empty.")
+
+    message = "\n".join(lines)
+    parts = split_message(message)
+
+    await interaction.response.send_message(parts[0], ephemeral=True)
+    for part in parts[1:]:
+        await interaction.followup.send(part, ephemeral=True)
 
 
 @bot.tree.command(
