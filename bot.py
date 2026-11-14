@@ -2,8 +2,8 @@
 
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
-- registers the /ping, /join, /leave, /play, /queue, /pause, /resume and /stop
-  slash commands to that one server so they show up instantly
+- registers the /ping, /join, /leave, /play, /queue, /skip, /pause, /resume
+  and /stop slash commands to that one server so they show up instantly
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 - songs requested while something is already playing wait in a queue and play
   automatically one after another
@@ -435,6 +435,84 @@ async def queue(interaction: discord.Interaction) -> None:
     await interaction.response.send_message(parts[0], ephemeral=True)
     for part in parts[1:]:
         await interaction.followup.send(part, ephemeral=True)
+
+
+@bot.tree.command(
+    name="skip",
+    description="Skip the current song and continue with the queue.",
+    guild=GUILD,
+)
+async def skip(interaction: discord.Interaction) -> None:
+    """Skip the current song and, if available, play the next queued song."""
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("`/skip` only works in a server.")
+        return
+
+    voice_client = await get_voice_client(interaction)
+    if voice_client is None:
+        return
+
+    # Skipping controls the playback that everyone hears, so require the
+    # caller to be in the same voice channel as the bot.
+    voice_state = interaction.user.voice
+    if voice_state is None or voice_state.channel is None:
+        await interaction.response.send_message(
+            "You need to be in a voice channel before you can use `/skip`.",
+            ephemeral=True,
+        )
+        return
+
+    bot_channel = voice_client.channel
+    if bot_channel is None or bot_channel.id != voice_state.channel.id:
+        await interaction.response.send_message(
+            "You need to be in my current voice channel to use `/skip`.",
+            ephemeral=True,
+        )
+        return
+
+    # This command works for both playing and paused audio.
+    if not voice_client.is_playing() and not voice_client.is_paused():
+        await interaction.response.send_message(
+            "Nothing is playing right now.",
+            ephemeral=True,
+        )
+        return
+
+    # Getting the next audio stream can take a few seconds, so answer the
+    # command now and send the real result afterwards.
+    await interaction.response.defer()
+
+    # Remove the current playback token before stopping. The audio `after`
+    # callback for that song will then return early, so it cannot advance the
+    # queue too while /skip starts the next song itself.
+    current_playbacks.pop(guild.id, None)
+    current_songs.pop(guild.id, None)
+
+    # stop() also closes the FFmpeg audio source; the bot stays in voice.
+    voice_client.stop()
+
+    queue = song_queues.setdefault(guild.id, [])
+
+    # Keep trying until a queued song starts successfully.
+    while queue:
+        next_song = queue.pop(0)
+        try:
+            audio_url = await asyncio.to_thread(extract_audio_url, next_song.url)
+            start_playback(guild, voice_client, audio_url, next_song)
+        except Exception as next_error:
+            await send_channel_message(
+                next_song.channel,
+                f"I could not play a queued song and skipped it: {next_error}",
+            )
+            continue
+
+        await interaction.followup.send("Skipped. Playing the next queued song.")
+        return
+
+    await interaction.followup.send(
+        "Skipped the current song. The queue is empty."
+    )
 
 
 @bot.tree.command(
