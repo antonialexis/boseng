@@ -3,8 +3,8 @@
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
 - registers the /ping, /join, /leave, /play, /queue, /skip, /previous,
-  /pause, /resume and /stop slash commands to that one server so they show
-  up instantly
+  /pause, /resume, /stop and /panel slash commands to that one server so they
+  show up instantly
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 - songs requested while something is already playing wait in a queue and play
   automatically one after another
@@ -219,6 +219,7 @@ async def leave(interaction: discord.Interaction) -> None:
         return
 
     await interaction.response.send_message(f"Left **{channel_name}**.")
+    await update_control_panel(guild)
 
 
 # Options for yt-dlp. "bestaudio/best" asks for the best audio-only stream,
@@ -350,6 +351,7 @@ async def handle_song_finished(
 
     # Do not continue if the bot was disconnected or moved to another channel.
     if guild.voice_client is not voice_client or not voice_client.is_connected():
+        await update_control_panel(guild)
         return
 
     queue = song_queues.setdefault(guild.id, [])
@@ -366,12 +368,14 @@ async def handle_song_finished(
                 f"I could not play a queued song and skipped it: {next_error}",
             )
             continue
+        await update_control_panel(guild)
         return
 
     await send_channel_message(
         finished_song.channel,
         "The queue has finished! Add more songs with /play.",
     )
+    await update_control_panel(guild)
 
 
 DISCORD_MESSAGE_LIMIT = 2000
@@ -523,11 +527,13 @@ async def skip(interaction: discord.Interaction) -> None:
             continue
 
         await interaction.followup.send("Skipped. Playing the next queued song.")
+        await update_control_panel(guild)
         return
 
     await interaction.followup.send(
         "Skipped the current song. The queue is empty."
     )
+    await update_control_panel(guild)
 
 
 @bot.tree.command(
@@ -608,11 +614,13 @@ async def previous(interaction: discord.Interaction) -> None:
             continue
 
         await interaction.followup.send("Playing the previous song.")
+        await update_control_panel(guild)
         return
 
     await interaction.followup.send(
         "I could not play any previous song. Use /play to add one."
     )
+    await update_control_panel(guild)
 
 
 @bot.tree.command(
@@ -695,6 +703,7 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         return
 
     await interaction.followup.send("Playing the requested YouTube video.")
+    await update_control_panel(guild)
 
 
 async def get_voice_client(
@@ -739,6 +748,7 @@ async def pause(interaction: discord.Interaction) -> None:
 
     voice_client.pause()
     await interaction.response.send_message("Paused the audio.")
+    await update_control_panel(interaction.guild)
 
 
 @bot.tree.command(
@@ -762,6 +772,7 @@ async def resume(interaction: discord.Interaction) -> None:
 
     voice_client.resume()
     await interaction.response.send_message("Resumed the audio.")
+    await update_control_panel(interaction.guild)
 
 
 @bot.tree.command(
@@ -791,6 +802,238 @@ async def stop(interaction: discord.Interaction) -> None:
         "Stopped the audio and cleared the queue. "
         "I am still connected to the voice channel."
     )
+    await update_control_panel(interaction.guild)
+
+
+class PlaybackControls(discord.ui.View):
+    """One set of playback buttons for one Discord server."""
+
+    def __init__(self, guild_id: int) -> None:
+        # timeout=None keeps the buttons usable until the bot stops.
+        super().__init__(timeout=None)
+        self.guild_id = guild_id
+
+    def refresh_state(self, guild: discord.Guild | None) -> None:
+        """Set button labels and disabled states from this server's playback."""
+        voice_client = guild.voice_client if guild is not None else None
+        connected = voice_client is not None and voice_client.is_connected()
+        active = connected and (
+            voice_client.is_playing() or voice_client.is_paused()
+        )
+        paused = connected and voice_client.is_paused()
+        history = (
+            playback_history.get(guild.id, [])
+            if guild is not None
+            else []
+        )
+
+        for item in self.children:
+            if not isinstance(item, discord.ui.Button) or item.custom_id is None:
+                continue
+
+            if item.custom_id == "music:pause":
+                item.label = "Resume" if paused else "Pause"
+            if item.custom_id == "music:previous":
+                item.disabled = not (connected and bool(history))
+            elif item.custom_id == "music:pause":
+                item.disabled = not active
+            elif item.custom_id == "music:skip":
+                item.disabled = not active
+            elif item.custom_id == "music:stop":
+                item.disabled = not connected
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        """Allow only users in this server's bot voice channel."""
+        guild = interaction.guild
+        if guild is None or guild.id != self.guild_id:
+            await interaction.response.send_message(
+                "These playback controls belong to a different server.",
+                ephemeral=True,
+            )
+            return False
+
+        voice_client = guild.voice_client
+        if voice_client is None or not voice_client.is_connected():
+            await interaction.response.send_message(
+                "I am not connected to a voice channel.",
+                ephemeral=True,
+            )
+            return False
+
+        voice_state = interaction.user.voice
+        if voice_state is None or voice_state.channel is None:
+            await interaction.response.send_message(
+                "You need to be in a voice channel to use these controls.",
+                ephemeral=True,
+            )
+            return False
+
+        bot_channel = voice_client.channel
+        if bot_channel is None or bot_channel.id != voice_state.channel.id:
+            await interaction.response.send_message(
+                "You need to be in my current voice channel to use these controls.",
+                ephemeral=True,
+            )
+            return False
+
+        return True
+
+    @discord.ui.button(
+        label="Previous",
+        style=discord.ButtonStyle.secondary,
+        custom_id="music:previous",
+        emoji="⏮️",
+    )
+    async def previous_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        """Run the existing /previous logic, which also refreshes the panel."""
+        await call_playback_command(previous, interaction)
+
+    @discord.ui.button(
+        label="Pause",
+        style=discord.ButtonStyle.primary,
+        custom_id="music:pause",
+        emoji="⏸️",
+    )
+    async def pause_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        """Run /pause or /resume, whichever matches the current state.
+
+        The slash command refreshes the control panel itself, so the button
+        does not need to do it again.
+        """
+        command = pause
+        voice_client = interaction.guild.voice_client
+        if voice_client is not None and voice_client.is_paused():
+            command = resume
+
+        await call_playback_command(command, interaction)
+
+    @discord.ui.button(
+        label="Stop",
+        style=discord.ButtonStyle.danger,
+        custom_id="music:stop",
+        emoji="⏹️",
+    )
+    async def stop_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        """Run the existing /stop logic, which also refreshes the panel."""
+        await call_playback_command(stop, interaction)
+
+    @discord.ui.button(
+        label="Skip",
+        style=discord.ButtonStyle.primary,
+        custom_id="music:skip",
+        emoji="⏭️",
+    )
+    async def skip_button(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        """Run the existing /skip logic, which also refreshes the panel."""
+        await call_playback_command(skip, interaction)
+
+
+# The bot remembers one panel message and one view per server.
+panel_messages: dict[int, discord.Message] = {}
+control_panels: dict[int, PlaybackControls] = {}
+
+
+async def update_control_panel(guild: discord.Guild | None) -> None:
+    """Refresh a server's control panel, if that server has one."""
+    if guild is None:
+        return
+
+    view = control_panels.get(guild.id)
+    if view is None:
+        return
+
+    view.refresh_state(guild)
+    message = panel_messages.get(guild.id)
+    if message is None:
+        return
+
+    try:
+        await message.edit(view=view)
+    except discord.NotFound:
+        # The panel was deleted, so forget it and allow /panel to make a new one.
+        panel_messages.pop(guild.id, None)
+        control_panels.pop(guild.id, None)
+    except discord.HTTPException as error:
+        print(f"Could not update the control panel: {error}")
+
+
+async def call_playback_command(
+    command: object,
+    interaction: discord.Interaction,
+) -> None:
+    """Run the function behind an existing playback slash command."""
+    callback = getattr(command, "callback", command)
+    await callback(interaction)
+
+
+@bot.tree.command(
+    name="panel",
+    description="Show buttons for controlling playback.",
+    guild=GUILD,
+)
+async def panel(interaction: discord.Interaction) -> None:
+    """Create or reuse the single playback control panel for this server."""
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "`/panel` only works in a server.",
+            ephemeral=True,
+        )
+        return
+
+    view = control_panels.get(guild.id)
+    message = panel_messages.get(guild.id)
+    if view is not None and message is not None:
+        # There is already one panel for this server, so refresh it instead of
+        # creating a second one.
+        view.refresh_state(guild)
+        try:
+            await message.edit(view=view)
+        except discord.NotFound:
+            panel_messages.pop(guild.id, None)
+            control_panels.pop(guild.id, None)
+        except discord.HTTPException as error:
+            print(f"Could not reuse the existing control panel: {error}")
+            return
+        else:
+            await interaction.response.send_message(
+                "The playback controls are already available above.",
+                ephemeral=True,
+            )
+            return
+
+    view = PlaybackControls(guild.id)
+    view.refresh_state(guild)
+    await interaction.response.send_message(
+        "Use these buttons to control playback.",
+        view=view,
+    )
+
+    try:
+        message = await interaction.original_response()
+    except discord.HTTPException as error:
+        print(f"Could not remember the new control panel: {error}")
+        return
+
+    panel_messages[guild.id] = message
+    control_panels[guild.id] = view
+    bot.add_view(view, message_id=message.id)
 
 
 if __name__ == "__main__":
