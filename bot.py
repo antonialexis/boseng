@@ -8,6 +8,8 @@ This file only sets up the basics for now:
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 - songs requested while something is already playing wait in a queue and play
   automatically one after another
+- /panel shows a Now Playing embed with the four playback buttons attached;
+  the embed shows the video title, thumbnail and a link while a song plays
 """
 
 import asyncio
@@ -92,10 +94,16 @@ bot = MusicBot()
 
 @dataclass
 class Song:
-    """A YouTube URL waiting to play, and the text channel that requested it."""
+    """A YouTube URL waiting to play, and the text channel that requested it.
+
+    The title and thumbnail are filled in from yt-dlp when the song actually
+    starts playing, so songs waiting in the queue can have them as None.
+    """
 
     url: str
     channel: Messageable
+    title: str | None = None
+    thumbnail_url: str | None = None
 
 
 # One list of waiting songs per server, stored by the server's ID.
@@ -254,8 +262,11 @@ def is_youtube_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and host in youtube_hosts
 
 
-def extract_audio_url(url: str) -> str:
-    """Ask yt-dlp for a direct audio stream URL.
+def extract_audio_info(url: str) -> dict:
+    """Ask yt-dlp for the audio stream URL and the video's metadata.
+
+    The info includes the title and thumbnail, so one request provides both
+    the stream to play and the details for the Now Playing embed.
 
     Talking to YouTube can take a few seconds and blocks while it waits, so
     /play calls this function with asyncio.to_thread instead of running it
@@ -267,7 +278,7 @@ def extract_audio_url(url: str) -> str:
     if not info or not info.get("url"):
         raise ValueError("yt-dlp did not return an audio stream for this URL.")
 
-    return info["url"]
+    return info
 
 
 async def send_channel_message(channel: Messageable, message: str) -> None:
@@ -303,6 +314,22 @@ def start_playback(
             current_playbacks.pop(guild.id, None)
             current_songs.pop(guild.id, None)
         raise
+
+
+async def play_song(
+    guild: discord.Guild,
+    voice_client: discord.VoiceClient,
+    song: Song,
+) -> None:
+    """Get one song's audio stream and metadata, then start playing it.
+
+    yt-dlp returns the title and thumbnail in the same request as the audio
+    URL, so the song's metadata is filled in here without a second download.
+    """
+    info = await asyncio.to_thread(extract_audio_info, song.url)
+    song.title = info.get("title")
+    song.thumbnail_url = info.get("thumbnail")
+    start_playback(guild, voice_client, info["url"], song)
 
 
 def schedule_song_finished(
@@ -360,8 +387,7 @@ async def handle_song_finished(
     while queue:
         next_song = queue.pop(0)
         try:
-            audio_url = await asyncio.to_thread(extract_audio_url, next_song.url)
-            start_playback(guild, voice_client, audio_url, next_song)
+            await play_song(guild, voice_client, next_song)
         except Exception as next_error:
             await send_channel_message(
                 next_song.channel,
@@ -517,8 +543,7 @@ async def skip(interaction: discord.Interaction) -> None:
     while queue:
         next_song = queue.pop(0)
         try:
-            audio_url = await asyncio.to_thread(extract_audio_url, next_song.url)
-            start_playback(guild, voice_client, audio_url, next_song)
+            await play_song(guild, voice_client, next_song)
         except Exception as next_error:
             await send_channel_message(
                 next_song.channel,
@@ -603,8 +628,7 @@ async def previous(interaction: discord.Interaction) -> None:
     while history:
         previous_song = history.pop()
         try:
-            audio_url = await asyncio.to_thread(extract_audio_url, previous_song.url)
-            start_playback(guild, voice_client, audio_url, previous_song)
+            await play_song(guild, voice_client, previous_song)
         except Exception as previous_error:
             await send_channel_message(
                 previous_song.channel,
@@ -672,7 +696,7 @@ async def play(interaction: discord.Interaction, url: str) -> None:
     await interaction.response.defer()
 
     try:
-        audio_url = await asyncio.to_thread(extract_audio_url, url)
+        info = await asyncio.to_thread(extract_audio_info, url)
     except (yt_dlp.utils.YoutubeDLError, ValueError) as error:
         await interaction.followup.send(f"I could not get that video's audio: {error}")
         return
@@ -691,13 +715,14 @@ async def play(interaction: discord.Interaction, url: str) -> None:
 
     # FFmpegPCMAudio starts FFmpeg, which turns the stream into the PCM audio
     # that discord.py sends to the voice channel.
+    song = Song(
+        url=url,
+        channel=interaction.channel,
+        title=info.get("title"),
+        thumbnail_url=info.get("thumbnail"),
+    )
     try:
-        start_playback(
-            guild,
-            voice_client,
-            audio_url,
-            Song(url=url, channel=interaction.channel),
-        )
+        start_playback(guild, voice_client, info["url"], song)
     except Exception as error:
         await interaction.followup.send(f"I could not play that audio: {error}")
         return
@@ -949,8 +974,48 @@ panel_messages: dict[int, discord.Message] = {}
 control_panels: dict[int, PlaybackControls] = {}
 
 
+def build_now_playing_embed(guild: discord.Guild) -> discord.Embed:
+    """Build the embed shown on this server's control panel message.
+
+    While a song is playing (or paused), the embed shows the video title,
+    a link, the thumbnail and the playback status. Otherwise it shows that
+    nothing is playing, so the panel never looks stale.
+    """
+    voice_client = guild.voice_client
+    active = (
+        voice_client is not None
+        and voice_client.is_connected()
+        and (voice_client.is_playing() or voice_client.is_paused())
+    )
+    song = current_songs.get(guild.id)
+
+    if active and song is not None:
+        status = "⏸️ Paused" if voice_client.is_paused() else "▶️ Playing"
+
+        # Discord limits embed titles to 256 characters, and a few YouTube
+        # titles are longer, so trim the rare long one.
+        title = song.title or song.url
+        if len(title) > 256:
+            title = title[:255] + "…"
+
+        embed = discord.Embed(title=title, url=song.url, description=status)
+        embed.set_author(name="Now Playing")
+        if song.thumbnail_url:
+            embed.set_thumbnail(url=song.thumbnail_url)
+        return embed
+
+    return discord.Embed(
+        title="Nothing Playing",
+        description="Add more songs with /play.",
+    )
+
+
 async def update_control_panel(guild: discord.Guild | None) -> None:
-    """Refresh a server's control panel, if that server has one."""
+    """Refresh a server's control panel, if that server has one.
+
+    This is the single place that updates the panel, so the Now Playing
+    embed and the buttons always change together.
+    """
     if guild is None:
         return
 
@@ -959,12 +1024,13 @@ async def update_control_panel(guild: discord.Guild | None) -> None:
         return
 
     view.refresh_state(guild)
+    embed = build_now_playing_embed(guild)
     message = panel_messages.get(guild.id)
     if message is None:
         return
 
     try:
-        await message.edit(view=view)
+        await message.edit(embed=embed, view=view)
     except discord.NotFound:
         # The panel was deleted, so forget it and allow /panel to make a new one.
         panel_messages.pop(guild.id, None)
@@ -1003,8 +1069,9 @@ async def panel(interaction: discord.Interaction) -> None:
         # There is already one panel for this server, so refresh it instead of
         # creating a second one.
         view.refresh_state(guild)
+        embed = build_now_playing_embed(guild)
         try:
-            await message.edit(view=view)
+            await message.edit(embed=embed, view=view)
         except discord.NotFound:
             panel_messages.pop(guild.id, None)
             control_panels.pop(guild.id, None)
@@ -1022,6 +1089,7 @@ async def panel(interaction: discord.Interaction) -> None:
     view.refresh_state(guild)
     await interaction.response.send_message(
         "Use these buttons to control playback.",
+        embed=build_now_playing_embed(guild),
         view=view,
     )
 
