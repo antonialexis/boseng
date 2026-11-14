@@ -2,8 +2,9 @@
 
 This file only sets up the basics for now:
 - reads the bot token and the server (guild) ID from a .env file
-- registers the /ping, /join, /leave, /play, /queue, /skip, /pause, /resume
-  and /stop slash commands to that one server so they show up instantly
+- registers the /ping, /join, /leave, /play, /queue, /skip, /previous,
+  /pause, /resume and /stop slash commands to that one server so they show
+  up instantly
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 - songs requested while something is already playing wait in a queue and play
   automatically one after another
@@ -107,9 +108,13 @@ current_playbacks: dict[int, object] = {}
 # The song that is currently playing, stored by server ID for /queue.
 current_songs: dict[int, Song] = {}
 
+# Songs that finished or were skipped, one list per server, oldest first.
+# /previous plays the newest entry and removes it from this history.
+playback_history: dict[int, list[Song]] = {}
+
 
 def clear_playback_state(guild: discord.Guild) -> None:
-    """Forget the current song and queue for this server.
+    """Forget the current song, queue and history for this server.
 
     Removing the token makes the old audio callback return early, so a manual
     stop does not start another song or announce that the queue finished.
@@ -117,6 +122,7 @@ def clear_playback_state(guild: discord.Guild) -> None:
     current_playbacks.pop(guild.id, None)
     current_songs.pop(guild.id, None)
     song_queues.pop(guild.id, None)
+    playback_history.pop(guild.id, None)
 
 
 @bot.tree.command(
@@ -329,6 +335,9 @@ async def handle_song_finished(
     if current_playbacks.get(guild.id) is not token:
         return
 
+    # Remember the finished song before dropping its playback token. Because
+    # the token has been checked, this cannot record the same song twice.
+    playback_history.setdefault(guild.id, []).append(finished_song)
     current_playbacks.pop(guild.id, None)
     current_songs.pop(guild.id, None)
 
@@ -483,6 +492,12 @@ async def skip(interaction: discord.Interaction) -> None:
     # command now and send the real result afterwards.
     await interaction.response.defer()
 
+    # Remember the song being skipped before dropping its playback token. The
+    # token is then removed, so its audio callback cannot remember it twice.
+    skipped_song = current_songs.get(guild.id)
+    if skipped_song is not None:
+        playback_history.setdefault(guild.id, []).append(skipped_song)
+
     # Remove the current playback token before stopping. The audio `after`
     # callback for that song will then return early, so it cannot advance the
     # queue too while /skip starts the next song itself.
@@ -512,6 +527,91 @@ async def skip(interaction: discord.Interaction) -> None:
 
     await interaction.followup.send(
         "Skipped the current song. The queue is empty."
+    )
+
+
+@bot.tree.command(
+    name="previous",
+    description="Play the previously played song.",
+    guild=GUILD,
+)
+async def previous(interaction: discord.Interaction) -> None:
+    """Return to the previous song, keeping the current one queued."""
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message(
+            "`/previous` only works in a server."
+        )
+        return
+
+    voice_client = await get_voice_client(interaction)
+    if voice_client is None:
+        return
+
+    # Like /skip, this controls the playback that everyone hears, so require
+    # the caller to be in the same voice channel as the bot.
+    voice_state = interaction.user.voice
+    if voice_state is None or voice_state.channel is None:
+        await interaction.response.send_message(
+            "You need to be in a voice channel before you can use `/previous`.",
+            ephemeral=True,
+        )
+        return
+
+    bot_channel = voice_client.channel
+    if bot_channel is None or bot_channel.id != voice_state.channel.id:
+        await interaction.response.send_message(
+            "You need to be in my current voice channel to use `/previous`.",
+            ephemeral=True,
+        )
+        return
+
+    history = playback_history.get(guild.id, [])
+    if not history:
+        await interaction.response.send_message(
+            "There is no previous song to play.",
+            ephemeral=True,
+        )
+        return
+
+    # Getting the old audio stream can take a few seconds, so answer the
+    # command now and send the real result afterwards.
+    await interaction.response.defer()
+
+    # If a song is active, keep it at the front of the queue before replacing
+    # it. It is therefore not lost: /skip can return to it later.
+    if voice_client.is_playing() or voice_client.is_paused():
+        current_song = current_songs.get(guild.id)
+        if current_song is not None:
+            song_queues.setdefault(guild.id, []).insert(0, current_song)
+
+        # Invalidate the old token before stop(), so its callback returns
+        # early and cannot also advance the queue or change history.
+        current_playbacks.pop(guild.id, None)
+        current_songs.pop(guild.id, None)
+
+        # stop() also closes the FFmpeg audio source; the bot stays in voice.
+        voice_client.stop()
+
+    # Keep trying older history entries until one starts successfully.
+    while history:
+        previous_song = history.pop()
+        try:
+            audio_url = await asyncio.to_thread(extract_audio_url, previous_song.url)
+            start_playback(guild, voice_client, audio_url, previous_song)
+        except Exception as previous_error:
+            await send_channel_message(
+                previous_song.channel,
+                f"I could not play the previous song and skipped it: "
+                f"{previous_error}",
+            )
+            continue
+
+        await interaction.followup.send("Playing the previous song.")
+        return
+
+    await interaction.followup.send(
+        "I could not play any previous song. Use /play to add one."
     )
 
 
