@@ -8,8 +8,9 @@ This file only sets up the basics for now:
 - /play uses yt-dlp to find a YouTube audio stream and FFmpeg to play it
 - songs requested while something is already playing wait in a queue and play
   automatically one after another
-- /panel shows a Now Playing embed with the four playback buttons attached;
-  the embed shows the video title, thumbnail and a link while a song plays
+- a Now Playing embed with the four playback buttons attached is sent with
+  /panel, or automatically the first time a song starts in a server; the
+  embed shows the video title, thumbnail and a link while a song plays
 """
 
 import asyncio
@@ -394,7 +395,7 @@ async def handle_song_finished(
                 f"I could not play a queued song and skipped it: {next_error}",
             )
             continue
-        await update_control_panel(guild)
+        await ensure_control_panel(guild, next_song.channel)
         return
 
     await send_channel_message(
@@ -552,7 +553,7 @@ async def skip(interaction: discord.Interaction) -> None:
             continue
 
         await interaction.followup.send("Skipped. Playing the next queued song.")
-        await update_control_panel(guild)
+        await ensure_control_panel(guild, next_song.channel)
         return
 
     await interaction.followup.send(
@@ -638,7 +639,7 @@ async def previous(interaction: discord.Interaction) -> None:
             continue
 
         await interaction.followup.send("Playing the previous song.")
-        await update_control_panel(guild)
+        await ensure_control_panel(guild, previous_song.channel)
         return
 
     await interaction.followup.send(
@@ -728,7 +729,7 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         return
 
     await interaction.followup.send("Playing the requested YouTube video.")
-    await update_control_panel(guild)
+    await ensure_control_panel(guild, interaction.channel)
 
 
 async def get_voice_client(
@@ -1039,6 +1040,46 @@ async def update_control_panel(guild: discord.Guild | None) -> None:
         print(f"Could not update the control panel: {error}")
 
 
+async def ensure_control_panel(
+    guild: discord.Guild,
+    channel: Messageable | None,
+) -> None:
+    """Update a guild's panel, or create one in `channel` if there is none.
+
+    Playback calls this whenever a new song starts. An existing panel message
+    is edited in place, so no second panel is created. If the bot forgot its
+    panel (for example after a restart) or the old message was deleted, a
+    replacement panel is sent to the channel the song was requested in.
+    """
+    view = control_panels.get(guild.id)
+    if view is not None and guild.id in panel_messages:
+        await update_control_panel(guild)
+
+        # If the panel survived the update, we are done. If its message was
+        # deleted, update_control_panel forgot it and we send a new one below.
+        if guild.id in control_panels:
+            return
+
+    if channel is None:
+        return
+
+    view = PlaybackControls(guild.id)
+    view.refresh_state(guild)
+    try:
+        message = await channel.send(
+            "Use these buttons to control playback.",
+            embed=build_now_playing_embed(guild),
+            view=view,
+        )
+    except discord.HTTPException as error:
+        print(f"Could not send a new control panel: {error}")
+        return
+
+    panel_messages[guild.id] = message
+    control_panels[guild.id] = view
+    bot.add_view(view, message_id=message.id)
+
+
 async def call_playback_command(
     command: object,
     interaction: discord.Interaction,
@@ -1073,6 +1114,8 @@ async def panel(interaction: discord.Interaction) -> None:
         try:
             await message.edit(embed=embed, view=view)
         except discord.NotFound:
+            # The panel message was deleted, so forget it and fall through to
+            # create a fresh panel below.
             panel_messages.pop(guild.id, None)
             control_panels.pop(guild.id, None)
         except discord.HTTPException as error:
