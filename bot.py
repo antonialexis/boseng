@@ -1320,6 +1320,7 @@ async def send_control_panel_message(
     that channel (for example missing Send Messages permission), falling back
     to the active slash-command interaction still delivers the panel.
     """
+    content = "Control Panel"
 
     # Never post a guild's panel into a channel belonging to another guild.
     channel_guild = getattr(channel, "guild", None)
