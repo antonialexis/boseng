@@ -1,7 +1,10 @@
 """Tests for Spotify playlist URL detection, API pagination, error handling, and /play flow."""
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
+
+import discord
 
 import bot
 from test_panel import (
@@ -10,6 +13,7 @@ from test_panel import (
     FakeTextChannel,
     FakeVoiceChannel,
     get_buttons_by_id,
+    make_http_response,
 )
 
 
@@ -96,16 +100,27 @@ class SpotifyPlaylistTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _reset_state() -> None:
+        for guild_id in list(bot.playlist_tasks.keys()):
+            bot.cancel_playlist_tasks(guild_id)
         for view in list(bot.control_panels.values()):
             view.stop()
         bot.panel_messages.clear()
         bot.control_panels.clear()
         bot.panel_locks.clear()
+        bot.playlist_tasks.clear()
+        bot.playlist_locks.clear()
         bot.song_queues.clear()
         bot.current_playbacks.clear()
         bot.current_songs.clear()
         bot.playback_history.clear()
         bot.spotify_token_cache.clear()
+        bot.youtube_search_cache.clear()
+
+    @staticmethod
+    async def _wait_for_background_playlists(guild_id: int) -> None:
+        tasks = list(bot.playlist_tasks.get(guild_id, ()))
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     def test_spotify_url_and_id_parsing(self) -> None:
         """Detect valid/invalid Spotify playlist and track URLs."""
@@ -202,6 +217,7 @@ class SpotifyPlaylistTests(unittest.IsolatedAsyncioTestCase):
             await bot.play.callback(
                 play_cmd, "https://open.spotify.com/playlist/PL123"
             )
+            await self._wait_for_background_playlists(guild.id)
 
             self.assertTrue(play_cmd.response.deferred)
             self.assertEqual(bot.current_songs[guild.id].spotify_title, "Song 1")
@@ -423,6 +439,7 @@ class SpotifyPlaylistTests(unittest.IsolatedAsyncioTestCase):
         ):
             cmd = FakeInteraction(guild, text_channel, voice_channel)
             await bot.play.callback(cmd, "https://open.spotify.com/playlist/MIXED")
+            await self._wait_for_background_playlists(guild.id)
 
         self.assertEqual(bot.current_songs[guild.id].spotify_title, "Track 1")
         self.assertEqual(
@@ -618,6 +635,230 @@ class SpotifyPlaylistTests(unittest.IsolatedAsyncioTestCase):
                 [s.url for s in bot.song_queues[guild.id]],
                 ["https://www.youtube.com/watch?v=normalYT"],
             )
+
+    def test_flat_search_options_used_only_for_search(self) -> None:
+        """search_youtube uses extract_flat='in_playlist'; full extraction does not."""
+        self.assertEqual(bot.YTDL_SEARCH_OPTIONS.get("extract_flat"), "in_playlist")
+        self.assertNotIn("extract_flat", bot.YTDL_OPTIONS)
+
+    async def test_first_track_starts_immediately_while_rest_resolve_concurrently_in_order(self) -> None:
+        """Track #1 plays before Track #2..4 resolve; concurrent batch preserves exact order."""
+        guild = FakeGuild(508)
+        text_channel = FakeTextChannel(608, guild)
+        voice_channel = FakeVoiceChannel(708, "Music", guild)
+
+        fake_playlist = {
+            "name": "Fast Start",
+            "spotify_url": "https://open.spotify.com/playlist/FAST1",
+            "tracks": [
+                {
+                    "title": f"Song {i}",
+                    "artists": f"Artist {i}",
+                    "album": "Album",
+                    "duration_ms": 180000,
+                    "spotify_url": f"https://open.spotify.com/track/fast{i}",
+                }
+                for i in range(1, 5)
+            ],
+            "unavailable_count": 0,
+            "unsupported_count": 0,
+            "total_items": 4,
+        }
+
+        release_rest = asyncio.Event()
+        in_flight = 0
+        max_in_flight = 0
+
+        async def fake_search(query: str) -> list[dict]:
+            nonlocal in_flight, max_in_flight
+            num = int(query.split()[-1])
+            if num > 1:
+                await release_rest.wait()
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                # Make later tracks finish faster to verify exact order is preserved.
+                await asyncio.sleep(0.01 * (5 - num))
+                in_flight -= 1
+            return [{"id": f"yt{num}", "title": query, "duration": 180}]
+
+        with (
+            patch.object(bot, "fetch_spotify_playlist", AsyncMock(return_value=fake_playlist)),
+            patch.object(bot, "search_youtube", side_effect=fake_search),
+            patch.object(
+                bot,
+                "extract_audio_info",
+                return_value={"url": "https://stream/yt1", "title": "YT 1", "thumbnail": None},
+            ),
+            patch.object(bot.discord, "FFmpegPCMAudio", return_value=object()),
+        ):
+            cmd = FakeInteraction(guild, text_channel, voice_channel)
+            await bot.play.callback(cmd, "https://open.spotify.com/playlist/FAST1")
+
+            # Track #1 is ALREADY playing and panel is shown BEFORE Tracks #2..4 resolve!
+            self.assertEqual(bot.current_songs[guild.id].spotify_title, "Song 1")
+            self.assertEqual(len(text_channel.live_messages), 1)
+            self.assertIn(guild.id, bot.playlist_tasks)
+            self.assertEqual(bot.song_queues.get(guild.id, []), [])
+
+            # Let background batch resolve concurrently.
+            release_rest.set()
+            await self._wait_for_background_playlists(guild.id)
+
+        self.assertGreaterEqual(max_in_flight, 2)
+        self.assertEqual(
+            [s.spotify_title for s in bot.song_queues[guild.id]],
+            ["Song 2", "Song 3", "Song 4"],
+        )
+        # Still only 1 live panel.
+        self.assertEqual(len(text_channel.live_messages), 1)
+
+    async def test_stop_cancels_background_playlist_loading(self) -> None:
+        """/stop cancels in-progress background loading so no late tracks enter the queue."""
+        guild = FakeGuild(509)
+        text_channel = FakeTextChannel(609, guild)
+        voice_channel = FakeVoiceChannel(709, "Music", guild)
+
+        fake_playlist = {
+            "name": "Cancel Me",
+            "spotify_url": "https://open.spotify.com/playlist/CANCEL1",
+            "tracks": [
+                {
+                    "title": f"Song {i}",
+                    "artists": f"Artist {i}",
+                    "album": "Album",
+                    "duration_ms": 180000,
+                    "spotify_url": f"https://open.spotify.com/track/can{i}",
+                }
+                for i in range(1, 5)
+            ],
+            "unavailable_count": 0,
+            "unsupported_count": 0,
+            "total_items": 4,
+        }
+
+        block_rest = asyncio.Event()
+
+        async def fake_search(query: str) -> list[dict]:
+            num = int(query.split()[-1])
+            if num > 1:
+                await block_rest.wait()
+            return [{"id": f"yt{num}", "title": query, "duration": 180}]
+
+        with (
+            patch.object(bot, "fetch_spotify_playlist", AsyncMock(return_value=fake_playlist)),
+            patch.object(bot, "search_youtube", side_effect=fake_search),
+            patch.object(
+                bot,
+                "extract_audio_info",
+                return_value={"url": "https://stream/yt1", "title": "YT 1", "thumbnail": None},
+            ),
+            patch.object(bot.discord, "FFmpegPCMAudio", return_value=object()),
+        ):
+            await bot.play.callback(
+                FakeInteraction(guild, text_channel, voice_channel),
+                "https://open.spotify.com/playlist/CANCEL1",
+            )
+            bg_tasks = list(bot.playlist_tasks.get(guild.id, ()))
+            self.assertEqual(len(bg_tasks), 1)
+
+            await bot.stop.callback(FakeInteraction(guild, text_channel, voice_channel))
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+        self.assertTrue(bg_tasks[0].cancelled() or bg_tasks[0].done())
+        self.assertEqual(bot.song_queues.get(guild.id, []), [])
+        self.assertNotIn(guild.id, bot.playlist_tasks)
+
+    async def test_youtube_search_cache_hits_and_evicts_on_playback_error(self) -> None:
+        """Repeated Spotify tracks hit the YouTube cache; broken videos are evicted."""
+        track = {
+            "title": "Cached Song",
+            "artists": "Cache Artist",
+            "album": "Cache Album",
+            "duration_ms": 200000,
+            "spotify_url": "https://open.spotify.com/track/CACHE1",
+        }
+        search_mock = AsyncMock(
+            return_value=[{"id": "ytCache1", "title": "Cache Artist Cached Song", "duration": 200}]
+        )
+
+        with patch.object(bot, "search_youtube", search_mock):
+            first = await bot.match_spotify_track_to_youtube(track)
+            second = await bot.match_spotify_track_to_youtube(track)
+
+        self.assertEqual(search_mock.await_count, 1)
+        self.assertEqual(first["youtube_url"], "https://www.youtube.com/watch?v=ytCache1")
+        self.assertEqual(second["youtube_url"], first["youtube_url"])
+
+        # If play_song fails to extract audio for that cached URL, the entry is evicted.
+        guild = FakeGuild(510)
+        text_channel = FakeTextChannel(610, guild)
+        vc = await FakeVoiceChannel(710, "Music", guild).connect()
+        song = bot.Song(
+            url="https://www.youtube.com/watch?v=ytCache1",
+            channel=text_channel,
+            spotify_url="https://open.spotify.com/track/CACHE1",
+        )
+        with patch.object(bot, "extract_audio_info", side_effect=ValueError("video removed")):
+            with self.assertRaises(ValueError):
+                await bot.play_song(guild, vc, song)
+
+        self.assertNotIn("https://open.spotify.com/track/CACHE1", bot.youtube_search_cache)
+
+    async def test_expired_progress_webhook_falls_back_to_channel_message(self) -> None:
+        """If progress_message.edit fails (e.g. 15-min webhook expiry), fall back cleanly."""
+        guild = FakeGuild(511)
+        text_channel = FakeTextChannel(611, guild)
+        voice_channel = FakeVoiceChannel(711, "Music", guild)
+
+        fake_playlist = {
+            "name": "Long Playlist",
+            "spotify_url": "https://open.spotify.com/playlist/LONG1",
+            "tracks": [
+                {
+                    "title": f"Song {i}",
+                    "artists": "Artist",
+                    "album": "Album",
+                    "duration_ms": 180000,
+                    "spotify_url": f"https://open.spotify.com/track/long{i}",
+                }
+                for i in range(1, 3)
+            ],
+            "unavailable_count": 0,
+            "unsupported_count": 0,
+            "total_items": 2,
+        }
+
+        cmd = FakeInteraction(guild, text_channel, voice_channel)
+        expired_error = discord.HTTPException(
+            make_http_response(401, "Unauthorized"),
+            {"code": 50027, "message": "Invalid Webhook Token"},
+        )
+
+        async def fake_search(query: str) -> list[dict]:
+            # Expire the progress message right after it is created.
+            if cmd.followup.messages:
+                cmd.followup.messages[0].edit_error = expired_error
+            num = query.split()[-1]
+            return [{"id": f"yt{num}", "title": query, "duration": 180}]
+
+        with (
+            patch.object(bot, "fetch_spotify_playlist", AsyncMock(return_value=fake_playlist)),
+            patch.object(bot, "search_youtube", side_effect=fake_search),
+            patch.object(
+                bot,
+                "extract_audio_info",
+                return_value={"url": "https://stream/yt1", "title": "YT 1", "thumbnail": None},
+            ),
+            patch.object(bot.discord, "FFmpegPCMAudio", return_value=object()),
+        ):
+            await bot.play.callback(cmd, "https://open.spotify.com/playlist/LONG1")
+            await self._wait_for_background_playlists(guild.id)
+
+        self.assertEqual(bot.current_songs[guild.id].spotify_title, "Song 1")
+        self.assertEqual([s.spotify_title for s in bot.song_queues[guild.id]], ["Song 2"])
+        self.assertTrue(
+            any("Long Playlist" in msg.content for msg in text_channel.sent_messages)
+        )
 
 
 if __name__ == "__main__":

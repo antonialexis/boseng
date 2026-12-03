@@ -135,13 +135,38 @@ current_songs: dict[int, Song] = {}
 # /previous plays the newest entry and removes it from this history.
 playback_history: dict[int, list[Song]] = {}
 
+# Active background playlist-loading tasks and queue-order locks per server.
+# /stop, /leave, or moving voice channels cancels in-progress background loading.
+playlist_tasks: dict[int, set[asyncio.Task]] = {}
+playlist_locks: dict[int, asyncio.Lock] = {}
+
+
+def get_playlist_lock(guild_id: int) -> asyncio.Lock:
+    """Return the per-server lock that keeps playlist batches in order."""
+    lock = playlist_locks.get(guild_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        playlist_locks[guild_id] = lock
+    return lock
+
+
+def cancel_playlist_tasks(guild_id: int) -> None:
+    """Cancel any background playlist loading currently running for this server."""
+    tasks = playlist_tasks.pop(guild_id, None)
+    if not tasks:
+        return
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+
 
 def clear_playback_state(guild: discord.Guild) -> None:
-    """Forget the current song, queue and history for this server.
+    """Forget the current song, queue, history, and background playlist loads.
 
     Removing the token makes the old audio callback return early, so a manual
     stop does not start another song or announce that the queue finished.
     """
+    cancel_playlist_tasks(guild.id)
     current_playbacks.pop(guild.id, None)
     current_songs.pop(guild.id, None)
     song_queues.pop(guild.id, None)
@@ -254,6 +279,13 @@ YTDL_OPTIONS = {
     "no_warnings": True,
 }
 
+# Flat search options for ytsearch: reads only search-result metadata (id,
+# title, duration) without extracting full video formats for every candidate.
+YTDL_SEARCH_OPTIONS = {
+    **YTDL_OPTIONS,
+    "extract_flat": "in_playlist",
+}
+
 # Options for FFmpeg. These keep a streamed connection alive and skip video.
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
@@ -339,6 +371,14 @@ SPOTIFY_PLAYLIST_AUTH_HELP = (
 # How many YouTube search results to look at, and words that usually mean a
 # result is not the standard studio recording.
 YT_SEARCH_RESULTS = 5
+PLAYLIST_SEARCH_CONCURRENCY = 3
+PLAYLIST_PROGRESS_INTERVAL = 3.0
+YOUTUBE_SEARCH_CACHE_MAX = 500
+
+# In-memory cache mapping a Spotify track key -> stable YouTube watch URL.
+# Temporary FFmpeg stream URLs are never cached because they expire quickly.
+youtube_search_cache: dict[str, str] = {}
+
 UNWANTED_YT_WORDS = (
     "live",
     "cover",
@@ -751,12 +791,14 @@ async def fetch_spotify_playlist(playlist_id: str) -> dict:
 
 
 async def search_youtube(query: str) -> list[dict]:
-    """Search YouTube with yt-dlp and return the result entries.
+    """Search YouTube with yt-dlp flat extraction and return result entries.
 
-    Like the other yt-dlp work, this blocks, so it runs in a thread.
+    Using extract_flat="in_playlist" reads id, title, and duration directly
+    from YouTube's search results without doing full format extraction on each
+    candidate video. Runs in a worker thread so it never blocks the event loop.
     """
     def run_search() -> list[dict]:
-        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
+        with yt_dlp.YoutubeDL(YTDL_SEARCH_OPTIONS) as ydl:
             info = ydl.extract_info(f"ytsearch{YT_SEARCH_RESULTS}:{query}", download=False)
         return list((info or {}).get("entries") or [])
 
@@ -797,22 +839,58 @@ def pick_youtube_match(entries: list[dict], duration_ms: int | None) -> dict | N
     return pool[0]
 
 
+def get_youtube_cache_key(
+    track: dict,
+    fallback_spotify_url: str | None = None,
+) -> str:
+    """Return a stable cache key for one Spotify track's YouTube match."""
+    spotify_url = track.get("spotify_url") or fallback_spotify_url
+    if spotify_url:
+        return spotify_url
+    artists = (track.get("artists") or "").strip().lower()
+    title = (track.get("title") or "").strip().lower()
+    return f"{artists}::{title}"
+
+
+def cache_youtube_match(cache_key: str, youtube_url: str) -> None:
+    """Store one Spotify -> YouTube watch URL mapping with a bounded size."""
+    if cache_key in youtube_search_cache:
+        youtube_search_cache[cache_key] = youtube_url
+        return
+    if len(youtube_search_cache) >= YOUTUBE_SEARCH_CACHE_MAX:
+        oldest_key = next(iter(youtube_search_cache))
+        youtube_search_cache.pop(oldest_key, None)
+    youtube_search_cache[cache_key] = youtube_url
+
+
+def evict_cached_youtube_match(song: Song) -> None:
+    """Drop a cached YouTube URL if playback failed (e.g. deleted video)."""
+    if song.spotify_url and youtube_search_cache.get(song.spotify_url) == song.url:
+        youtube_search_cache.pop(song.spotify_url, None)
+
+
 async def match_spotify_track_to_youtube(
     track: dict,
     fallback_spotify_url: str | None = None,
 ) -> dict:
     """Search YouTube for one Spotify track and return Song-ready metadata."""
-    query = f"{track['artists']} {track['title']}"
-    entries = await search_youtube(query)
-    match = pick_youtube_match(entries, track["duration_ms"])
-    if match is None:
-        raise SpotifyError(
-            f'I could not find "{track["title"]}" on YouTube. Try playing it '
-            "with a YouTube link instead."
-        )
+    cache_key = get_youtube_cache_key(track, fallback_spotify_url)
+    youtube_url = youtube_search_cache.get(cache_key)
+
+    if youtube_url is None:
+        query = f"{track['artists']} {track['title']}"
+        entries = await search_youtube(query)
+        match = pick_youtube_match(entries, track["duration_ms"])
+        if match is None:
+            raise SpotifyError(
+                f'I could not find "{track["title"]}" on YouTube. Try playing it '
+                "with a YouTube link instead."
+            )
+        youtube_url = f"https://www.youtube.com/watch?v={match['id']}"
+        cache_youtube_match(cache_key, youtube_url)
 
     return {
-        "youtube_url": f"https://www.youtube.com/watch?v={match['id']}",
+        "youtube_url": youtube_url,
         "spotify_url": track["spotify_url"] or fallback_spotify_url,
         "spotify_title": track["title"],
         "spotify_artist": track["artists"],
@@ -884,7 +962,11 @@ async def play_song(
     yt-dlp returns the title and thumbnail in the same request as the audio
     URL, so the song's metadata is filled in here without a second download.
     """
-    info = await asyncio.to_thread(extract_audio_info, song.url)
+    try:
+        info = await asyncio.to_thread(extract_audio_info, song.url)
+    except Exception:
+        evict_cached_youtube_match(song)
+        raise
     song.title = info.get("title")
     song.thumbnail_url = info.get("thumbnail")
     start_playback(guild, voice_client, info["url"], song)
@@ -1245,13 +1327,151 @@ def format_playlist_skip_summary(
     return " (" + "; ".join(notes) + ")"
 
 
+async def resolve_playlist_batch(
+    tracks: list[dict],
+    channel: Messageable | None,
+) -> tuple[list[Song], int]:
+    """Match a small batch of Spotify tracks on YouTube concurrently in order."""
+    async def resolve_one(track: dict) -> Song | None:
+        try:
+            resolved = await match_spotify_track_to_youtube(track)
+        except (SpotifyError, yt_dlp.utils.YoutubeDLError, ValueError):
+            return None
+        return Song(
+            url=resolved["youtube_url"],
+            channel=channel,
+            spotify_url=resolved["spotify_url"],
+            spotify_title=resolved["spotify_title"],
+            spotify_artist=resolved["spotify_artist"],
+            spotify_album=resolved["spotify_album"],
+        )
+
+    results = await asyncio.gather(*(resolve_one(track) for track in tracks))
+    matched = [song for song in results if song is not None]
+    unmatched = len(results) - len(matched)
+    return matched, unmatched
+
+
+async def load_remaining_playlist_tracks(
+    guild: discord.Guild,
+    voice_client: discord.VoiceClient,
+    channel: Messageable | None,
+    playlist_name: str,
+    started_label: str,
+    remaining_tracks: list[dict],
+    *,
+    initial_unmatched: int,
+    unavailable_count: int,
+    unsupported_count: int,
+    update_progress,
+) -> None:
+    """Resolve and queue the rest of a playlist in the background in order."""
+    queued_count = 0
+    unmatched_count = initial_unmatched
+    processed = 0
+    total_remaining = len(remaining_tracks)
+    last_progress_at = time.monotonic()
+
+    try:
+        async with get_playlist_lock(guild.id):
+            for offset in range(0, total_remaining, PLAYLIST_SEARCH_CONCURRENCY):
+                if (
+                    guild.voice_client is not voice_client
+                    or not voice_client.is_connected()
+                ):
+                    return
+
+                batch = remaining_tracks[offset : offset + PLAYLIST_SEARCH_CONCURRENCY]
+                batch_songs, batch_unmatched = await resolve_playlist_batch(
+                    batch, channel
+                )
+                processed += len(batch)
+                unmatched_count += batch_unmatched
+
+                if (
+                    guild.voice_client is not voice_client
+                    or not voice_client.is_connected()
+                ):
+                    return
+
+                if batch_songs:
+                    # If Track #1 was very short and finished before batch 1
+                    # returned, resume playback instead of leaving songs idle.
+                    if not voice_client.is_playing() and not voice_client.is_paused():
+                        for idx, candidate in enumerate(batch_songs):
+                            try:
+                                await play_song(guild, voice_client, candidate)
+                            except Exception:
+                                unmatched_count += 1
+                                continue
+                            queued_count += 1
+                            leftover = batch_songs[idx + 1 :]
+                            if leftover:
+                                song_queues.setdefault(guild.id, []).extend(leftover)
+                                queued_count += len(leftover)
+                            await update_control_panel(
+                                guild,
+                                channel,
+                                create_if_missing=True,
+                                move_to_bottom=True,
+                            )
+                            break
+                    else:
+                        song_queues.setdefault(guild.id, []).extend(batch_songs)
+                        queued_count += len(batch_songs)
+
+                now = time.monotonic()
+                if (
+                    processed < total_remaining
+                    and now - last_progress_at >= PLAYLIST_PROGRESS_INTERVAL
+                ):
+                    last_progress_at = now
+                    await update_progress(
+                        f"Playing **{playlist_name}** — started **{started_label}**. "
+                        f"Loaded {processed}/{total_remaining} remaining track(s)..."
+                    )
+
+        skip_note = format_playlist_skip_summary(
+            unmatched_count=unmatched_count,
+            unavailable_count=unavailable_count,
+            unsupported_count=unsupported_count,
+        )
+        if queued_count:
+            summary = (
+                f"Playing **{playlist_name}** — started **{started_label}** and "
+                f"queued **{queued_count}** more track(s){skip_note}."
+            )
+        else:
+            summary = (
+                f"Playing **{playlist_name}** — started **{started_label}**{skip_note}."
+            )
+        await update_progress(summary)
+    except asyncio.CancelledError:
+        return
+
+
+def register_playlist_task(guild_id: int, task: asyncio.Task) -> None:
+    """Track a background playlist task so /stop or /leave can cancel it."""
+    tasks = playlist_tasks.setdefault(guild_id, set())
+    tasks.add(task)
+
+    def cleanup(done_task: asyncio.Task) -> None:
+        guild_tasks = playlist_tasks.get(guild_id)
+        if guild_tasks is not None:
+            guild_tasks.discard(done_task)
+            if not guild_tasks:
+                playlist_tasks.pop(guild_id, None)
+
+    task.add_done_callback(cleanup)
+
+
 async def handle_spotify_playlist(
     interaction: discord.Interaction,
     guild: discord.Guild,
     voice_channel: discord.VoiceBasedChannel,
     url: str,
 ) -> None:
-    """Load a Spotify playlist, match its tracks on YouTube, and queue/play them."""
+    """Load a Spotify playlist, start Track #1 quickly, and queue the rest."""
     await interaction.response.defer()
 
     playlist_id = get_spotify_playlist_id(url)
@@ -1283,57 +1503,64 @@ async def handle_spotify_playlist(
     )
 
     async def update_progress(text: str) -> None:
+        nonlocal progress_message
         if progress_message is not None:
             try:
                 await progress_message.edit(content=text)
                 return
             except discord.HTTPException:
-                pass
-        await interaction.followup.send(text)
-
-    matched_songs: list[Song] = []
-    unmatched_count = 0
-
-    for index, track in enumerate(tracks, start=1):
-        try:
-            resolved = await match_spotify_track_to_youtube(track)
-        except (SpotifyError, yt_dlp.utils.YoutubeDLError, ValueError):
-            unmatched_count += 1
-        else:
-            matched_songs.append(
-                Song(
-                    url=resolved["youtube_url"],
-                    channel=interaction.channel,
-                    spotify_url=resolved["spotify_url"],
-                    spotify_title=resolved["spotify_title"],
-                    spotify_artist=resolved["spotify_artist"],
-                    spotify_album=resolved["spotify_album"],
-                )
-            )
-
-        if total_playable > 5 and index < total_playable and index % 5 == 0:
-            await update_progress(
-                f"Loading Spotify playlist **{playlist_name}**: "
-                f"matched {len(matched_songs)}/{index} of {total_playable} tracks..."
-            )
-
-    if not matched_songs:
-        skip_note = format_playlist_skip_summary(
-            unmatched_count=unmatched_count,
-            unavailable_count=unavailable_count,
-            unsupported_count=unsupported_count,
-        )
-        await update_progress(
-            f"I could not play any tracks from **{playlist_name}**{skip_note}."
-        )
-        return
+                # Interaction webhook tokens expire after 15 minutes; fall back
+                # to a regular channel message so large playlists never crash.
+                progress_message = None
+        if interaction.channel is not None:
+            await send_channel_message(interaction.channel, text)
 
     voice_client = guild.voice_client
     if voice_client is not None and (
         voice_client.is_playing() or voice_client.is_paused()
     ):
-        queue = song_queues.setdefault(guild.id, [])
-        queue.extend(matched_songs)
+        # Music is already playing: resolve tracks in small concurrent batches
+        # and append them in exact playlist order once ready.
+        matched_songs: list[Song] = []
+        unmatched_count = 0
+        processed = 0
+        last_progress_at = time.monotonic()
+
+        for offset in range(0, total_playable, PLAYLIST_SEARCH_CONCURRENCY):
+            batch = tracks[offset : offset + PLAYLIST_SEARCH_CONCURRENCY]
+            batch_songs, batch_unmatched = await resolve_playlist_batch(
+                batch, interaction.channel
+            )
+            matched_songs.extend(batch_songs)
+            unmatched_count += batch_unmatched
+            processed += len(batch)
+
+            now = time.monotonic()
+            if (
+                processed < total_playable
+                and now - last_progress_at >= PLAYLIST_PROGRESS_INTERVAL
+            ):
+                last_progress_at = now
+                await update_progress(
+                    f"Loading Spotify playlist **{playlist_name}**: "
+                    f"matched {len(matched_songs)}/{processed} of {total_playable} tracks..."
+                )
+
+        if not matched_songs:
+            skip_note = format_playlist_skip_summary(
+                unmatched_count=unmatched_count,
+                unavailable_count=unavailable_count,
+                unsupported_count=unsupported_count,
+            )
+            await update_progress(
+                f"I could not play any tracks from **{playlist_name}**{skip_note}."
+            )
+            return
+
+        async with get_playlist_lock(guild.id):
+            queue = song_queues.setdefault(guild.id, [])
+            queue.extend(matched_songs)
+
         skip_note = format_playlist_skip_summary(
             unmatched_count=unmatched_count,
             unavailable_count=unavailable_count,
@@ -1352,60 +1579,101 @@ async def handle_spotify_playlist(
         )
         return
 
-    # Nothing is playing: join the user's voice channel and start the first
-    # matched track, appending the remaining tracks in playlist order.
-    try:
-        if voice_client is None:
-            voice_client = await voice_channel.connect()
-        elif voice_client.channel is None or voice_client.channel.id != voice_channel.id:
-            await voice_client.disconnect(force=True)
-            voice_client = await voice_channel.connect()
-    except (discord.DiscordException, asyncio.TimeoutError) as error:
-        await update_progress(f"I could not join that voice channel: {error}")
-        return
-
+    # Nothing is playing: find the first playable track and start playback
+    # immediately, then resolve the remaining tracks in the background.
+    unmatched_count = 0
     started_song: Song | None = None
-    remaining_songs: list[Song] = []
-    for idx, candidate in enumerate(matched_songs):
+    remaining_tracks: list[dict] = []
+    connected_client: discord.VoiceClient | None = None
+
+    for idx, track in enumerate(tracks):
         try:
-            await play_song(guild, voice_client, candidate)
+            resolved = await match_spotify_track_to_youtube(track)
+        except (SpotifyError, yt_dlp.utils.YoutubeDLError, ValueError):
+            unmatched_count += 1
+            continue
+
+        candidate = Song(
+            url=resolved["youtube_url"],
+            channel=interaction.channel,
+            spotify_url=resolved["spotify_url"],
+            spotify_title=resolved["spotify_title"],
+            spotify_artist=resolved["spotify_artist"],
+            spotify_album=resolved["spotify_album"],
+        )
+
+        # If another command started playback while we searched, switch to queueing.
+        current_vc = guild.voice_client
+        if current_vc is not None and (
+            current_vc.is_playing() or current_vc.is_paused()
+        ):
+            song_queues.setdefault(guild.id, []).append(candidate)
+            connected_client = current_vc
+            started_song = candidate
+            remaining_tracks = tracks[idx + 1 :]
+            break
+
+        if connected_client is None:
+            try:
+                if current_vc is None:
+                    connected_client = await voice_channel.connect()
+                elif (
+                    current_vc.channel is None
+                    or current_vc.channel.id != voice_channel.id
+                ):
+                    await current_vc.disconnect(force=True)
+                    connected_client = await voice_channel.connect()
+                else:
+                    connected_client = current_vc
+            except (discord.DiscordException, asyncio.TimeoutError) as error:
+                await update_progress(f"I could not join that voice channel: {error}")
+                return
+
+        try:
+            await play_song(guild, connected_client, candidate)
         except Exception:
             unmatched_count += 1
             continue
+
         started_song = candidate
-        remaining_songs = matched_songs[idx + 1 :]
+        remaining_tracks = tracks[idx + 1 :]
         break
 
-    if started_song is None:
+    if started_song is None or connected_client is None:
         skip_note = format_playlist_skip_summary(
             unmatched_count=unmatched_count,
             unavailable_count=unavailable_count,
             unsupported_count=unsupported_count,
         )
         await update_progress(
-            f"I could not start playback for **{playlist_name}**{skip_note}."
+            f"I could not play any tracks from **{playlist_name}**{skip_note}."
         )
         return
 
-    if remaining_songs:
-        song_queues.setdefault(guild.id, []).extend(remaining_songs)
-
-    skip_note = format_playlist_skip_summary(
-        unmatched_count=unmatched_count,
-        unavailable_count=unavailable_count,
-        unsupported_count=unsupported_count,
-    )
     started_label = started_song.spotify_title or started_song.title or started_song.url
-    if remaining_songs:
-        summary = (
-            f"Playing **{playlist_name}** — started **{started_label}** and "
-            f"queued **{len(remaining_songs)}** more track(s){skip_note}."
+
+    if not remaining_tracks:
+        skip_note = format_playlist_skip_summary(
+            unmatched_count=unmatched_count,
+            unavailable_count=unavailable_count,
+            unsupported_count=unsupported_count,
         )
-    else:
-        summary = (
+        await update_progress(
             f"Playing **{playlist_name}** — started **{started_label}**{skip_note}."
         )
-    await update_progress(summary)
+        await update_control_panel(
+            guild,
+            interaction.channel,
+            create_if_missing=True,
+            interaction=interaction,
+            move_to_bottom=True,
+        )
+        return
+
+    await update_progress(
+        f"Playing **{playlist_name}** — started **{started_label}**. "
+        f"Loading **{len(remaining_tracks)}** more track(s) in the background..."
+    )
     await update_control_panel(
         guild,
         interaction.channel,
@@ -1413,6 +1681,22 @@ async def handle_spotify_playlist(
         interaction=interaction,
         move_to_bottom=True,
     )
+
+    task = asyncio.create_task(
+        load_remaining_playlist_tracks(
+            guild,
+            connected_client,
+            interaction.channel,
+            playlist_name,
+            started_label,
+            remaining_tracks,
+            initial_unmatched=unmatched_count,
+            unavailable_count=unavailable_count,
+            unsupported_count=unsupported_count,
+            update_progress=update_progress,
+        )
+    )
+    register_playlist_task(guild.id, task)
 
 
 @bot.tree.command(

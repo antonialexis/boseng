@@ -272,15 +272,20 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _clear_bot_state() -> None:
+        for guild_id in list(bot.playlist_tasks.keys()):
+            bot.cancel_playlist_tasks(guild_id)
         for view in list(bot.control_panels.values()):
             view.stop()
         bot.panel_messages.clear()
         bot.control_panels.clear()
         bot.panel_locks.clear()
+        bot.playlist_tasks.clear()
+        bot.playlist_locks.clear()
         bot.song_queues.clear()
         bot.current_playbacks.clear()
         bot.current_songs.clear()
         bot.playback_history.clear()
+        bot.youtube_search_cache.clear()
 
     async def test_play_creates_panel_automatically_with_embed_and_four_buttons(self) -> None:
         """1. Playback starts with no panel reference -> panel is created."""
