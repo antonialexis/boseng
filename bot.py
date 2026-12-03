@@ -11,14 +11,18 @@ This file only sets up the basics for now:
 - a Now Playing embed with the four playback buttons attached is sent with
   /panel, or automatically the first time a song starts in a server; the
   embed shows the video title, thumbnail and a link while a song plays
-- /play also accepts Spotify track links: the track is looked up in the
-  Spotify Web API (needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in
-  .env) and the matching YouTube video is played instead
+- /play also accepts Spotify track and playlist links: metadata is looked up
+  in the Spotify Web API (tracks need SPOTIFY_CLIENT_ID and
+  SPOTIFY_CLIENT_SECRET in .env; playlists also need SPOTIFY_REFRESH_TOKEN
+  for a user-authorized token due to Spotify's API restrictions) and the
+  matching YouTube videos are played through the existing queue
 """
 
 import asyncio
 import os
+import re
 import sys
+import time
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -298,17 +302,38 @@ class SpotifyError(Exception):
 
 # Free credentials for the official Spotify Web API. They are read from .env
 # and are never printed or logged.
+# Tracks can use Client Credentials (ID + secret). Playlists require a user
+# OAuth refresh token (SPOTIFY_REFRESH_TOKEN) under Spotify's current API rules.
 SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
+SPOTIFY_REFRESH_TOKEN = os.getenv("SPOTIFY_REFRESH_TOKEN")
 
 SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
 SPOTIFY_TRACK_API_URL = "https://api.spotify.com/v1/tracks/{id}"
+SPOTIFY_PLAYLIST_API_URL = "https://api.spotify.com/v1/playlists/{id}"
+SPOTIFY_PLAYLIST_ITEMS_API_URL = "https://api.spotify.com/v1/playlists/{id}/items"
+SPOTIFY_PLAYLIST_PAGE_LIMIT = 50
+SPOTIFY_MAX_RATE_LIMIT_WAIT = 5
+SPOTIFY_ID_PATTERN = re.compile(r"^[A-Za-z0-9]+$")
+
+# In-memory cache of OAuth access tokens keyed by grant type:
+# "client_credentials" or "refresh_token" -> (access_token, expires_at_monotonic).
+spotify_token_cache: dict[str, tuple[str, float]] = {}
 
 SPOTIFY_SETUP_HELP = (
     "Spotify support needs free Spotify developer credentials. Create an app "
-    "at https://developer.spotify.com/dashboard (any name, Web API API), then "
+    "at https://developer.spotify.com/dashboard (any name, Web API), then "
     "add these two lines to the .env file next to bot.py and restart the bot: "
     "SPOTIFY_CLIENT_ID=your_client_id and SPOTIFY_CLIENT_SECRET=your_secret."
+)
+
+SPOTIFY_PLAYLIST_AUTH_HELP = (
+    "Spotify blocked playlist access (HTTP 403). Spotify's Web API does not "
+    "allow reading playlist items with Client Credentials alone: add a user "
+    "OAuth SPOTIFY_REFRESH_TOKEN (with playlist-read-private and "
+    "playlist-read-collaborative scopes) to .env and restart the bot. Note "
+    "that Spotify also restricts Development Mode apps to playlists owned by "
+    "or collaborated on by that authorized Spotify account."
 )
 
 # How many YouTube search results to look at, and words that usually mean a
@@ -340,18 +365,286 @@ def is_spotify_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and host == "open.spotify.com"
 
 
+def _spotify_path_parts(url: str) -> list[str]:
+    """Return path segments for a Spotify URL, ignoring optional /intl-xx/ prefix."""
+    parts = [part for part in urlparse(url).path.split("/") if part]
+    if parts and parts[0].lower().startswith("intl-"):
+        parts = parts[1:]
+    return parts
+
+
+def is_valid_spotify_id(spotify_id: str | None) -> bool:
+    """Return True if a Spotify base62 resource ID looks valid."""
+    return bool(spotify_id and SPOTIFY_ID_PATTERN.match(spotify_id))
+
+
 def get_spotify_track_id(url: str) -> str | None:
     """Return the track ID from a Spotify track link, or None for other links."""
     if url.startswith("spotify:"):
         parts = url.split(":")
         if len(parts) >= 3 and parts[1] == "track":
-            return parts[2] or None
+            candidate = parts[2]
+            return candidate if is_valid_spotify_id(candidate) else None
         return None
 
-    path_parts = [part for part in urlparse(url).path.split("/") if part]
+    path_parts = _spotify_path_parts(url)
     if len(path_parts) >= 2 and path_parts[0] == "track":
-        return path_parts[1] or None
+        candidate = path_parts[1]
+        return candidate if is_valid_spotify_id(candidate) else None
     return None
+
+
+def is_spotify_playlist_url(url: str) -> bool:
+    """Return True if a Spotify URL or URI refers to a playlist."""
+    if not is_spotify_url(url):
+        return False
+
+    if url.startswith("spotify:"):
+        parts = url.split(":")
+        if len(parts) >= 2 and parts[1] == "playlist":
+            return True
+        if len(parts) >= 4 and parts[1] == "user" and parts[3] == "playlist":
+            return True
+        return False
+
+    path_parts = _spotify_path_parts(url)
+    return bool(path_parts and path_parts[0] == "playlist")
+
+
+def get_spotify_playlist_id(url: str) -> str | None:
+    """Return a validated playlist ID from a Spotify playlist link, or None."""
+    if not is_spotify_playlist_url(url):
+        return None
+
+    candidate: str | None = None
+    if url.startswith("spotify:"):
+        parts = url.split(":")
+        if len(parts) == 3 and parts[1] == "playlist":
+            candidate = parts[2]
+        elif len(parts) == 5 and parts[1] == "user" and parts[3] == "playlist":
+            candidate = parts[4]
+    else:
+        path_parts = _spotify_path_parts(url)
+        if len(path_parts) == 2 and path_parts[0] == "playlist":
+            candidate = path_parts[1]
+
+    return candidate if is_valid_spotify_id(candidate) else None
+
+
+def parse_spotify_track_data(data: dict) -> dict:
+    """Extract normalized track metadata from a Spotify Track object."""
+    artists = ", ".join(
+        artist.get("name") or "" for artist in (data.get("artists") or [])
+    ).strip(", ")
+    return {
+        "title": data.get("name") or "Unknown title",
+        "artists": artists or "Unknown artist",
+        "album": (data.get("album") or {}).get("name"),
+        "duration_ms": data.get("duration_ms"),
+        "spotify_url": (data.get("external_urls") or {}).get("spotify"),
+    }
+
+
+def extract_playlist_tracks(items: list) -> tuple[list[dict], int, int]:
+    """Extract playable track dicts from one page of Spotify playlist items.
+
+    Returns (tracks, unavailable_count, unsupported_count).
+    Supports both the current `item` field and the legacy `track` field.
+    """
+    tracks: list[dict] = []
+    unavailable_count = 0
+    unsupported_count = 0
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            unavailable_count += 1
+            continue
+
+        # Current GET /playlists/{id}/items uses `item`; older responses use `track`.
+        media = entry.get("item")
+        if media is None:
+            media = entry.get("track")
+
+        if not isinstance(media, dict):
+            unavailable_count += 1
+            continue
+
+        if entry.get("is_local") or media.get("is_local"):
+            unavailable_count += 1
+            continue
+
+        item_type = media.get("type")
+        if item_type is not None and item_type != "track":
+            unsupported_count += 1
+            continue
+
+        if media.get("is_playable") is False or not media.get("name"):
+            unavailable_count += 1
+            continue
+
+        tracks.append(parse_spotify_track_data(media))
+
+    return tracks, unavailable_count, unsupported_count
+
+
+async def get_spotify_access_token(
+    session: aiohttp.ClientSession,
+    *,
+    use_user_token: bool = False,
+    force_refresh: bool = False,
+) -> str:
+    """Return a valid Spotify OAuth access token, refreshing when expired."""
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        raise SpotifyError(SPOTIFY_SETUP_HELP)
+
+    grant_type = (
+        "refresh_token"
+        if use_user_token and SPOTIFY_REFRESH_TOKEN
+        else "client_credentials"
+    )
+
+    if not force_refresh:
+        cached = spotify_token_cache.get(grant_type)
+        if cached is not None and time.monotonic() < cached[1]:
+            return cached[0]
+
+    form_data = {"grant_type": grant_type}
+    if grant_type == "refresh_token":
+        form_data["refresh_token"] = SPOTIFY_REFRESH_TOKEN
+
+    auth = aiohttp.BasicAuth(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET)
+    async with session.post(SPOTIFY_TOKEN_URL, data=form_data, auth=auth) as response:
+        if response.status != 200:
+            spotify_token_cache.pop(grant_type, None)
+            if grant_type == "refresh_token":
+                raise SpotifyError(
+                    "Spotify rejected the refresh token or app credentials "
+                    f"(HTTP {response.status}). Check SPOTIFY_CLIENT_ID, "
+                    "SPOTIFY_CLIENT_SECRET, and SPOTIFY_REFRESH_TOKEN."
+                )
+            raise SpotifyError(
+                "Spotify rejected the credentials "
+                f"(HTTP {response.status}). Check "
+                "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET."
+            )
+        payload = await response.json()
+
+    token = payload.get("access_token")
+    if not token:
+        raise SpotifyError("Spotify did not return an access token.")
+
+    expires_in = payload.get("expires_in") or 3600
+    try:
+        ttl = max(int(expires_in) - 30, 0)
+    except (TypeError, ValueError):
+        ttl = 3570
+    spotify_token_cache[grant_type] = (token, time.monotonic() + ttl)
+    return token
+
+
+async def spotify_api_get(
+    session: aiohttp.ClientSession,
+    url: str,
+    *,
+    params: dict | None = None,
+    use_user_token: bool = False,
+    resource_name: str = "resource",
+) -> dict:
+    """Send an authenticated GET request to the Spotify Web API.
+
+    Automatically refreshes once on HTTP 401 (expired token) and retries once
+    on short HTTP 429 rate limits.
+    """
+    grant_type = (
+        "refresh_token"
+        if use_user_token and SPOTIFY_REFRESH_TOKEN
+        else "client_credentials"
+    )
+    force_refresh = False
+    retried_401 = False
+    retried_429 = False
+
+    while True:
+        token = await get_spotify_access_token(
+            session,
+            use_user_token=use_user_token,
+            force_refresh=force_refresh,
+        )
+        force_refresh = False
+
+        async with session.get(
+            url,
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        ) as response:
+            if response.status == 200:
+                return await response.json()
+
+            if response.status == 401 and not retried_401:
+                retried_401 = True
+                force_refresh = True
+                spotify_token_cache.pop(grant_type, None)
+                continue
+
+            if response.status == 429:
+                retry_header = response.headers.get("Retry-After")
+                retry_after: float | None = None
+                if retry_header is not None:
+                    try:
+                        retry_after = float(retry_header)
+                    except ValueError:
+                        retry_after = None
+
+                if (
+                    not retried_429
+                    and retry_after is not None
+                    and 0 <= retry_after <= SPOTIFY_MAX_RATE_LIMIT_WAIT
+                ):
+                    retried_429 = True
+                    await asyncio.sleep(retry_after)
+                    continue
+
+                wait_hint = (
+                    f" in about {int(retry_after)} second(s)"
+                    if retry_after is not None and retry_after > 0
+                    else " shortly"
+                )
+                raise SpotifyError(
+                    f"Spotify rate-limited this request (HTTP 429). Please try again{wait_hint}."
+                )
+
+            if response.status == 401:
+                raise SpotifyError(
+                    "Spotify rejected the authentication token (HTTP 401). "
+                    "Check your Spotify credentials and SPOTIFY_REFRESH_TOKEN."
+                )
+
+            if response.status == 403:
+                if resource_name == "playlist":
+                    if not SPOTIFY_REFRESH_TOKEN:
+                        raise SpotifyError(SPOTIFY_PLAYLIST_AUTH_HELP)
+                    raise SpotifyError(
+                        "Spotify denied access to this playlist (HTTP 403). "
+                        "Spotify's API only allows reading items for playlists "
+                        "owned by or shared (collaborative) with the authorized "
+                        "Spotify account."
+                    )
+                raise SpotifyError(
+                    f"Spotify denied access to that {resource_name} (HTTP 403)."
+                )
+
+            if response.status == 404:
+                if resource_name == "playlist":
+                    raise SpotifyError(
+                        "That Spotify playlist could not be found, or it is "
+                        "private/restricted and inaccessible to this bot's "
+                        "Spotify account."
+                    )
+                raise SpotifyError(f"That Spotify {resource_name} does not exist.")
+
+            raise SpotifyError(
+                f"Spotify returned an error (HTTP {response.status})."
+            )
 
 
 async def fetch_spotify_track(track_id: str) -> dict:
@@ -360,50 +653,100 @@ async def fetch_spotify_track(track_id: str) -> dict:
     The Client Credentials flow uses the app's own credentials (no user
     login), which is enough for public track metadata.
     """
-    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
-        raise SpotifyError(SPOTIFY_SETUP_HELP)
-
     try:
         async with aiohttp.ClientSession() as session:
-            auth = aiohttp.BasicAuth(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET)
-            async with session.post(
-                SPOTIFY_TOKEN_URL,
-                data={"grant_type": "client_credentials"},
-                auth=auth,
-            ) as response:
-                if response.status != 200:
-                    raise SpotifyError(
-                        "Spotify rejected the credentials "
-                        f"(HTTP {response.status}). Check "
-                        "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET."
-                    )
-                token = (await response.json()).get("access_token")
-
-            if not token:
-                raise SpotifyError("Spotify did not return an access token.")
-
-            async with session.get(
+            data = await spotify_api_get(
+                session,
                 SPOTIFY_TRACK_API_URL.format(id=track_id),
-                headers={"Authorization": f"Bearer {token}"},
-            ) as response:
-                if response.status == 404:
-                    raise SpotifyError("That Spotify track does not exist.")
-                if response.status != 200:
-                    raise SpotifyError(
-                        f"Spotify returned an error (HTTP {response.status})."
-                    )
-                data = await response.json()
+                use_user_token=False,
+                resource_name="track",
+            )
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         raise SpotifyError(f"Could not reach Spotify: {error}") from error
 
+    return parse_spotify_track_data(data)
+
+
+async def fetch_spotify_playlist(playlist_id: str) -> dict:
+    """Fetch a Spotify playlist's metadata and all pages of its items."""
+    try:
+        async with aiohttp.ClientSession() as session:
+            playlist_data = await spotify_api_get(
+                session,
+                SPOTIFY_PLAYLIST_API_URL.format(id=playlist_id),
+                params={"fields": "name,external_urls"},
+                use_user_token=True,
+                resource_name="playlist",
+            )
+
+            playlist_name = playlist_data.get("name") or "Spotify playlist"
+            playlist_url = (playlist_data.get("external_urls") or {}).get("spotify")
+
+            tracks: list[dict] = []
+            unavailable_count = 0
+            unsupported_count = 0
+            total_items = 0
+
+            next_url: str | None = SPOTIFY_PLAYLIST_ITEMS_API_URL.format(
+                id=playlist_id
+            )
+            next_params: dict[str, int] | None = {
+                "limit": SPOTIFY_PLAYLIST_PAGE_LIMIT,
+                "offset": 0,
+            }
+            seen_urls: set[str] = set()
+
+            while next_url:
+                if next_url in seen_urls:
+                    break
+                seen_urls.add(next_url)
+
+                page = await spotify_api_get(
+                    session,
+                    next_url,
+                    params=next_params,
+                    use_user_token=True,
+                    resource_name="playlist",
+                )
+                # Spotify's `next` URL already includes the pagination query parameters.
+                next_params = None
+
+                page_items = page.get("items") or []
+                total_items += len(page_items)
+                page_tracks, page_unavailable, page_unsupported = (
+                    extract_playlist_tracks(page_items)
+                )
+                tracks.extend(page_tracks)
+                unavailable_count += page_unavailable
+                unsupported_count += page_unsupported
+
+                next_url = page.get("next")
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        raise SpotifyError(f"Could not reach Spotify: {error}") from error
+
+    if total_items == 0:
+        raise SpotifyError(f'The playlist "{playlist_name}" is empty.')
+
+    if not tracks:
+        reasons: list[str] = []
+        if unavailable_count:
+            reasons.append(f"{unavailable_count} unavailable")
+        if unsupported_count:
+            reasons.append(
+                f"{unsupported_count} unsupported (such as podcast episodes)"
+            )
+        detail = f" ({', '.join(reasons)})" if reasons else ""
+        raise SpotifyError(
+            f'The playlist "{playlist_name}" has no playable tracks{detail}.'
+        )
+
     return {
-        "title": data.get("name") or "Unknown title",
-        "artists": ", ".join(
-            artist.get("name") or "" for artist in data.get("artists", [])
-        ).strip(", ") or "Unknown artist",
-        "album": (data.get("album") or {}).get("name"),
-        "duration_ms": data.get("duration_ms"),
-        "spotify_url": data.get("external_urls", {}).get("spotify"),
+        "name": playlist_name,
+        "spotify_url": playlist_url,
+        "tracks": tracks,
+        "unavailable_count": unavailable_count,
+        "unsupported_count": unsupported_count,
+        "total_items": total_items,
     }
 
 
@@ -454,20 +797,11 @@ def pick_youtube_match(entries: list[dict], duration_ms: int | None) -> dict | N
     return pool[0]
 
 
-async def resolve_spotify_track(spotify_url: str) -> dict:
-    """Turn a Spotify track link into a playable YouTube video.
-
-    Spotify is only a source of track metadata; the audio comes from the
-    matched YouTube video, played by the existing YouTube playback system.
-    """
-    track_id = get_spotify_track_id(spotify_url)
-    if track_id is None:
-        raise SpotifyError(
-            "Only individual Spotify track links are supported - albums, "
-            "playlists and podcasts are not."
-        )
-
-    track = await fetch_spotify_track(track_id)
+async def match_spotify_track_to_youtube(
+    track: dict,
+    fallback_spotify_url: str | None = None,
+) -> dict:
+    """Search YouTube for one Spotify track and return Song-ready metadata."""
     query = f"{track['artists']} {track['title']}"
     entries = await search_youtube(query)
     match = pick_youtube_match(entries, track["duration_ms"])
@@ -479,11 +813,30 @@ async def resolve_spotify_track(spotify_url: str) -> dict:
 
     return {
         "youtube_url": f"https://www.youtube.com/watch?v={match['id']}",
-        "spotify_url": track["spotify_url"] or spotify_url,
+        "spotify_url": track["spotify_url"] or fallback_spotify_url,
         "spotify_title": track["title"],
         "spotify_artist": track["artists"],
         "spotify_album": track["album"],
     }
+
+
+async def resolve_spotify_track(spotify_url: str) -> dict:
+    """Turn a Spotify track link into a playable YouTube video.
+
+    Spotify is only a source of track metadata; the audio comes from the
+    matched YouTube video, played by the existing YouTube playback system.
+    """
+    track_id = get_spotify_track_id(spotify_url)
+    if track_id is None:
+        raise SpotifyError(
+            "Only Spotify track and playlist links are supported - albums, "
+            "artists and podcasts are not."
+        )
+
+    track = await fetch_spotify_track(track_id)
+    return await match_spotify_track_to_youtube(
+        track, fallback_spotify_url=spotify_url
+    )
 
 
 async def send_channel_message(channel: Messageable, message: str) -> None:
@@ -603,6 +956,7 @@ async def handle_song_finished(
             guild,
             next_song.channel or finished_song.channel,
             create_if_missing=True,
+            move_to_bottom=True,
         )
         return
 
@@ -770,6 +1124,7 @@ async def skip(interaction: discord.Interaction) -> None:
             next_song.channel or interaction.channel,
             create_if_missing=True,
             interaction=interaction,
+            move_to_bottom=True,
         )
         return
 
@@ -861,6 +1216,7 @@ async def previous(interaction: discord.Interaction) -> None:
             previous_song.channel or interaction.channel,
             create_if_missing=True,
             interaction=interaction,
+            move_to_bottom=True,
         )
         return
 
@@ -870,14 +1226,205 @@ async def previous(interaction: discord.Interaction) -> None:
     await update_control_panel(guild)
 
 
+def format_playlist_skip_summary(
+    *,
+    unmatched_count: int = 0,
+    unavailable_count: int = 0,
+    unsupported_count: int = 0,
+) -> str:
+    """Build a short note describing any skipped or unmatched playlist items."""
+    notes: list[str] = []
+    if unmatched_count:
+        notes.append(f"{unmatched_count} could not be matched on YouTube")
+    if unavailable_count:
+        notes.append(f"{unavailable_count} unavailable track(s) skipped")
+    if unsupported_count:
+        notes.append(f"{unsupported_count} unsupported item(s) skipped")
+    if not notes:
+        return ""
+    return " (" + "; ".join(notes) + ")"
+
+
+async def handle_spotify_playlist(
+    interaction: discord.Interaction,
+    guild: discord.Guild,
+    voice_channel: discord.VoiceBasedChannel,
+    url: str,
+) -> None:
+    """Load a Spotify playlist, match its tracks on YouTube, and queue/play them."""
+    await interaction.response.defer()
+
+    playlist_id = get_spotify_playlist_id(url)
+    if playlist_id is None:
+        await interaction.followup.send(
+            "I could not load that Spotify playlist: That does not look like "
+            "a valid Spotify playlist link."
+        )
+        return
+
+    try:
+        playlist = await fetch_spotify_playlist(playlist_id)
+    except SpotifyError as error:
+        await interaction.followup.send(
+            f"I could not load that Spotify playlist: {error}"
+        )
+        return
+
+    playlist_name = playlist["name"]
+    tracks = playlist["tracks"]
+    unavailable_count = playlist["unavailable_count"]
+    unsupported_count = playlist["unsupported_count"]
+    total_playable = len(tracks)
+
+    progress_message = await interaction.followup.send(
+        f"Loading Spotify playlist **{playlist_name}** "
+        f"({total_playable} track(s))...",
+        wait=True,
+    )
+
+    async def update_progress(text: str) -> None:
+        if progress_message is not None:
+            try:
+                await progress_message.edit(content=text)
+                return
+            except discord.HTTPException:
+                pass
+        await interaction.followup.send(text)
+
+    matched_songs: list[Song] = []
+    unmatched_count = 0
+
+    for index, track in enumerate(tracks, start=1):
+        try:
+            resolved = await match_spotify_track_to_youtube(track)
+        except (SpotifyError, yt_dlp.utils.YoutubeDLError, ValueError):
+            unmatched_count += 1
+        else:
+            matched_songs.append(
+                Song(
+                    url=resolved["youtube_url"],
+                    channel=interaction.channel,
+                    spotify_url=resolved["spotify_url"],
+                    spotify_title=resolved["spotify_title"],
+                    spotify_artist=resolved["spotify_artist"],
+                    spotify_album=resolved["spotify_album"],
+                )
+            )
+
+        if total_playable > 5 and index < total_playable and index % 5 == 0:
+            await update_progress(
+                f"Loading Spotify playlist **{playlist_name}**: "
+                f"matched {len(matched_songs)}/{index} of {total_playable} tracks..."
+            )
+
+    if not matched_songs:
+        skip_note = format_playlist_skip_summary(
+            unmatched_count=unmatched_count,
+            unavailable_count=unavailable_count,
+            unsupported_count=unsupported_count,
+        )
+        await update_progress(
+            f"I could not play any tracks from **{playlist_name}**{skip_note}."
+        )
+        return
+
+    voice_client = guild.voice_client
+    if voice_client is not None and (
+        voice_client.is_playing() or voice_client.is_paused()
+    ):
+        queue = song_queues.setdefault(guild.id, [])
+        queue.extend(matched_songs)
+        skip_note = format_playlist_skip_summary(
+            unmatched_count=unmatched_count,
+            unavailable_count=unavailable_count,
+            unsupported_count=unsupported_count,
+        )
+        await update_progress(
+            f"Added **{len(matched_songs)}** track(s) from **{playlist_name}** "
+            f"to the queue{skip_note}."
+        )
+        await update_control_panel(
+            guild,
+            interaction.channel,
+            create_if_missing=True,
+            interaction=interaction,
+            move_to_bottom=True,
+        )
+        return
+
+    # Nothing is playing: join the user's voice channel and start the first
+    # matched track, appending the remaining tracks in playlist order.
+    try:
+        if voice_client is None:
+            voice_client = await voice_channel.connect()
+        elif voice_client.channel is None or voice_client.channel.id != voice_channel.id:
+            await voice_client.disconnect(force=True)
+            voice_client = await voice_channel.connect()
+    except (discord.DiscordException, asyncio.TimeoutError) as error:
+        await update_progress(f"I could not join that voice channel: {error}")
+        return
+
+    started_song: Song | None = None
+    remaining_songs: list[Song] = []
+    for idx, candidate in enumerate(matched_songs):
+        try:
+            await play_song(guild, voice_client, candidate)
+        except Exception:
+            unmatched_count += 1
+            continue
+        started_song = candidate
+        remaining_songs = matched_songs[idx + 1 :]
+        break
+
+    if started_song is None:
+        skip_note = format_playlist_skip_summary(
+            unmatched_count=unmatched_count,
+            unavailable_count=unavailable_count,
+            unsupported_count=unsupported_count,
+        )
+        await update_progress(
+            f"I could not start playback for **{playlist_name}**{skip_note}."
+        )
+        return
+
+    if remaining_songs:
+        song_queues.setdefault(guild.id, []).extend(remaining_songs)
+
+    skip_note = format_playlist_skip_summary(
+        unmatched_count=unmatched_count,
+        unavailable_count=unavailable_count,
+        unsupported_count=unsupported_count,
+    )
+    started_label = started_song.spotify_title or started_song.title or started_song.url
+    if remaining_songs:
+        summary = (
+            f"Playing **{playlist_name}** — started **{started_label}** and "
+            f"queued **{len(remaining_songs)}** more track(s){skip_note}."
+        )
+    else:
+        summary = (
+            f"Playing **{playlist_name}** — started **{started_label}**{skip_note}."
+        )
+    await update_progress(summary)
+    await update_control_panel(
+        guild,
+        interaction.channel,
+        create_if_missing=True,
+        interaction=interaction,
+        move_to_bottom=True,
+    )
+
+
 @bot.tree.command(
     name="play",
-    description="Play a YouTube video in your voice channel.",
+    description="Play a YouTube video or a Spotify track/playlist in your voice channel.",
     guild=GUILD,
 )
-@app_commands.describe(url="A full YouTube video URL, like https://youtu.be/...")
+@app_commands.describe(
+    url="A YouTube URL or a Spotify track/playlist URL"
+)
 async def play(interaction: discord.Interaction, url: str) -> None:
-    """Play the audio of a single YouTube video."""
+    """Play a YouTube video, a Spotify track, or a Spotify playlist."""
     guild = interaction.guild
     if guild is None:
         await interaction.response.send_message("`/play` only works in a server.")
@@ -887,8 +1434,9 @@ async def play(interaction: discord.Interaction, url: str) -> None:
     if not is_youtube_url(url) and not is_spotify_url(url):
         await interaction.response.send_message(
             "That does not look like a YouTube or Spotify link. Please paste a "
-            "full URL, for example `https://www.youtube.com/watch?v=dQw4w9WgXcQ` "
-            "or `https://open.spotify.com/track/...`."
+            "full URL, for example `https://www.youtube.com/watch?v=dQw4w9WgXcQ`, "
+            "`https://open.spotify.com/track/...`, or "
+            "`https://open.spotify.com/playlist/...`."
         )
         return
 
@@ -897,6 +1445,10 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         await interaction.response.send_message(
             "You need to be in a voice channel before you can use `/play`."
         )
+        return
+
+    if is_spotify_playlist_url(url):
+        await handle_spotify_playlist(interaction, guild, voice_state.channel, url)
         return
 
     # Spotify links cannot be played directly: the track is looked up in the
@@ -937,6 +1489,13 @@ async def play(interaction: discord.Interaction, url: str) -> None:
             await interaction.followup.send(queued_reply, ephemeral=True)
         else:
             await interaction.response.send_message(queued_reply, ephemeral=True)
+        await update_control_panel(
+            guild,
+            interaction.channel,
+            create_if_missing=True,
+            interaction=interaction,
+            move_to_bottom=True,
+        )
         return
 
     channel = voice_state.channel
@@ -985,6 +1544,7 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         interaction.channel,
         create_if_missing=True,
         interaction=interaction,
+        move_to_bottom=True,
     )
 
 
@@ -1030,7 +1590,13 @@ async def pause(interaction: discord.Interaction) -> None:
 
     voice_client.pause()
     await interaction.response.send_message("Paused the audio.")
-    await update_control_panel(interaction.guild)
+    await update_control_panel(
+        interaction.guild,
+        interaction.channel,
+        create_if_missing=True,
+        interaction=interaction,
+        move_to_bottom=True,
+    )
 
 
 @bot.tree.command(
@@ -1054,7 +1620,13 @@ async def resume(interaction: discord.Interaction) -> None:
 
     voice_client.resume()
     await interaction.response.send_message("Resumed the audio.")
-    await update_control_panel(interaction.guild)
+    await update_control_panel(
+        interaction.guild,
+        interaction.channel,
+        create_if_missing=True,
+        interaction=interaction,
+        move_to_bottom=True,
+    )
 
 
 @bot.tree.command(
@@ -1358,19 +1930,51 @@ async def send_control_panel_message(
         return None
 
 
+def resolve_panel_channel(
+    guild: discord.Guild,
+    channel: Messageable | None,
+    existing_message: discord.Message | None = None,
+) -> Messageable | None:
+    """Pick the best text channel for this server's control panel."""
+    if channel is not None:
+        return channel
+    current_song = current_songs.get(guild.id)
+    if current_song is not None and current_song.channel is not None:
+        return current_song.channel
+    if existing_message is not None:
+        return getattr(existing_message, "channel", None)
+    return None
+
+
+async def delete_panel_message(message: discord.Message | None) -> None:
+    """Best-effort delete of an old panel message when moving it to the bottom."""
+    if message is None:
+        return
+    try:
+        await message.delete()
+    except discord.HTTPException as error:
+        if not is_unrecoverable_panel_error(error):
+            print(f"Could not delete the old control panel: {error}")
+
+
 async def update_control_panel(
     guild: discord.Guild | None,
     channel: Messageable | None = None,
     *,
     create_if_missing: bool = False,
     interaction: discord.Interaction | None = None,
+    move_to_bottom: bool = False,
 ) -> str:
-    """Edit a server's control panel in place, or create one when requested.
+    """Edit a server's control panel in place, or create/repost it at the bottom.
 
     This is the single panel lifecycle function used by playback events and
     `/panel`. A per-server lock keeps concurrent playback events from creating
     duplicate panels, and deleted, inaccessible, or expired panel messages are
     cleared so a replacement can be created cleanly.
+
+    When `move_to_bottom=True`, a fresh panel message is posted at the bottom
+    of the text channel and the previous panel message is deleted so the panel
+    stays the last message shown.
 
     Returns one of: `"updated"`, `"created"`, or `"none"`.
     """
@@ -1387,6 +1991,36 @@ async def update_control_panel(
             clear_control_panel(guild.id)
             view = None
             message = None
+
+        if move_to_bottom and (create_if_missing or message is not None):
+            target_channel = resolve_panel_channel(guild, channel, message)
+            new_view = PlaybackControls(guild.id)
+            new_view.refresh_state(guild)
+            embed = build_now_playing_embed(guild)
+
+            new_message = await send_control_panel_message(
+                guild,
+                target_channel,
+                embed,
+                new_view,
+                interaction=interaction,
+            )
+            if new_message is not None:
+                old_message = message
+                old_view = view
+                panel_messages[guild.id] = new_message
+                control_panels[guild.id] = new_view
+                bot.add_view(new_view, message_id=new_message.id)
+                if old_view is not None:
+                    old_view.stop()
+                await delete_panel_message(old_message)
+                return "created"
+
+            # Reposting failed; stop the unused view and fall back to editing
+            # the existing panel in place if one still exists.
+            new_view.stop()
+            if view is None or message is None:
+                return "none"
 
         if view is not None and message is not None:
             view.refresh_state(guild)
@@ -1405,12 +2039,7 @@ async def update_control_panel(
         if not create_if_missing:
             return "none"
 
-        target_channel = channel
-        if target_channel is None:
-            current_song = current_songs.get(guild.id)
-            if current_song is not None:
-                target_channel = current_song.channel
-
+        target_channel = resolve_panel_channel(guild, channel)
         view = PlaybackControls(guild.id)
         view.refresh_state(guild)
         embed = build_now_playing_embed(guild)

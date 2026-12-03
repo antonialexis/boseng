@@ -16,7 +16,7 @@ def make_http_response(status: int, reason: str = "Error") -> SimpleNamespace:
 
 
 class FakeMessage:
-    """Minimal stand-in for discord.Message that records edits."""
+    """Minimal stand-in for discord.Message that records edits and deletes."""
 
     _next_id = 1000
 
@@ -26,28 +26,43 @@ class FakeMessage:
         embed: discord.Embed | None,
         view: discord.ui.View | None,
         *,
+        channel: "FakeTextChannel | None" = None,
         edit_error: Exception | None = None,
+        delete_error: Exception | None = None,
     ) -> None:
         FakeMessage._next_id += 1
         self.id = FakeMessage._next_id
         self.content = content
         self.embed = embed
         self.view = view
+        self.channel = channel
         self.edit_error = edit_error
+        self.delete_error = delete_error
+        self.deleted = False
         self.edits: list[tuple[discord.Embed | None, discord.ui.View | None]] = []
 
     async def edit(
         self,
         *,
+        content: str | None = None,
         embed: discord.Embed | None = None,
         view: discord.ui.View | None = None,
     ) -> "FakeMessage":
         if self.edit_error is not None:
             raise self.edit_error
-        self.embed = embed
-        self.view = view
+        if content is not None:
+            self.content = content
+        if embed is not None:
+            self.embed = embed
+        if view is not None:
+            self.view = view
         self.edits.append((embed, view))
         return self
+
+    async def delete(self) -> None:
+        if self.delete_error is not None:
+            raise self.delete_error
+        self.deleted = True
 
 
 class FakeTextChannel:
@@ -67,6 +82,11 @@ class FakeTextChannel:
         self.send_delay = send_delay
         self.sent_messages: list[FakeMessage] = []
 
+    @property
+    def live_messages(self) -> list[FakeMessage]:
+        """Return messages in this channel that have not been deleted."""
+        return [msg for msg in self.sent_messages if not msg.deleted]
+
     async def send(
         self,
         content: str = "",
@@ -78,7 +98,7 @@ class FakeTextChannel:
             await asyncio.sleep(self.send_delay)
         if self.send_error is not None:
             raise self.send_error
-        message = FakeMessage(content, embed, view)
+        message = FakeMessage(content, embed, view, channel=self)
         self.sent_messages.append(message)
         return message
 
@@ -374,8 +394,8 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(original_msg.embed.title, "Song Two")
         self.assertIs(bot.panel_messages[guild.id], original_msg)
 
-    async def test_queueing_keeps_existing_panel_and_natural_advance_updates_it(self) -> None:
-        """3. Queuing does not duplicate the panel; next song starting updates it."""
+    async def test_queueing_moves_panel_to_bottom_and_natural_advance_keeps_it_last(self) -> None:
+        """3. /play queueing and natural queue advance repost panel as the last message."""
         guild = FakeGuild(104)
         text_channel = FakeTextChannel(204, guild)
         voice_channel = FakeVoiceChannel(304, "Music", guild)
@@ -397,27 +417,34 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         ):
             play1 = FakeInteraction(guild, text_channel, voice_channel)
             await bot.play.callback(play1, "https://www.youtube.com/watch?v=t1")
-            self.assertEqual(len(text_channel.sent_messages), 1)
-            panel_msg = text_channel.sent_messages[0]
-            self.assertEqual(panel_msg.embed.title, "Track One")
+            self.assertEqual(len(text_channel.live_messages), 1)
+            first_panel = text_channel.live_messages[-1]
+            self.assertEqual(first_panel.embed.title, "Track One")
 
-            # Queue a second song while the first is playing.
+            # Simulate chat activity pushing the panel up, then queue a second song.
+            chat_msg = await text_channel.send("chatting in the channel")
             play2 = FakeInteraction(guild, text_channel, voice_channel)
             await bot.play.callback(play2, "https://www.youtube.com/watch?v=t2")
-            self.assertEqual(len(text_channel.sent_messages), 1)
             self.assertEqual(len(bot.song_queues[guild.id]), 1)
+            self.assertTrue(first_panel.deleted)
+            self.assertEqual(len(text_channel.live_messages), 2)
+            self.assertIs(text_channel.live_messages[-1], bot.panel_messages[guild.id])
+            self.assertIsNot(text_channel.live_messages[-1], chat_msg)
+            second_panel = bot.panel_messages[guild.id]
+            self.assertEqual(second_panel.embed.title, "Track One")
 
-            # First song finishes naturally -> second song starts and updates panel.
+            # First song finishes naturally -> second song starts and panel moves to bottom.
             finished_song = bot.current_songs[guild.id]
             token = bot.current_playbacks[guild.id]
             await bot.handle_song_finished(
                 guild, guild.voice_client, finished_song, token, None
             )
 
-        self.assertEqual(len(text_channel.sent_messages), 1)
-        self.assertEqual(panel_msg.embed.title, "Track Two")
-        self.assertEqual(len(panel_msg.edits), 1)
-        buttons = get_buttons_by_id(panel_msg.view)
+        self.assertTrue(second_panel.deleted)
+        third_panel = bot.panel_messages[guild.id]
+        self.assertIs(text_channel.live_messages[-1], third_panel)
+        self.assertEqual(third_panel.embed.title, "Track Two")
+        buttons = get_buttons_by_id(third_panel.view)
         self.assertFalse(buttons["music:previous"].disabled)
 
     async def test_deleted_inaccessible_or_expired_panel_is_replaced(self) -> None:
@@ -529,8 +556,8 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chan_a.sent_messages[0].embed.title, "Guild A Updated")
         self.assertEqual(chan_b.sent_messages[0].embed.title, "Guild B Song")
 
-    async def test_skip_previous_pause_resume_stop_and_manual_panel_reuse(self) -> None:
-        """Verify /skip, /previous, /pause, /resume, /stop, and /panel reuse."""
+    async def test_skip_previous_pause_resume_keep_panel_last_and_stop_does_not_repost(self) -> None:
+        """Verify /pause, /resume, /skip, /previous repost panel last; /stop and /panel do not."""
         guild = FakeGuild(108)
         text_channel = FakeTextChannel(208, guild)
         voice_channel = FakeVoiceChannel(308, "Music", guild)
@@ -555,41 +582,60 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 FakeInteraction(guild, text_channel, voice_channel),
                 "https://www.youtube.com/watch?v=s2",
             )
-            panel_msg = text_channel.sent_messages[0]
+            before_pause_panel = bot.panel_messages[guild.id]
+            self.assertEqual(len(text_channel.live_messages), 1)
 
-            # /pause updates status and button label to Resume
+            # /pause moves panel to bottom with Paused status and Resume label
             await bot.pause.callback(FakeInteraction(guild, text_channel, voice_channel))
-            self.assertIn("Paused", panel_msg.embed.description)
-            self.assertEqual(get_buttons_by_id(panel_msg.view)["music:pause"].label, "Resume")
+            self.assertTrue(before_pause_panel.deleted)
+            paused_panel = bot.panel_messages[guild.id]
+            self.assertEqual(len(text_channel.live_messages), 1)
+            self.assertIs(text_channel.live_messages[-1], paused_panel)
+            self.assertIn("Paused", paused_panel.embed.description)
+            self.assertEqual(get_buttons_by_id(paused_panel.view)["music:pause"].label, "Resume")
 
-            # /resume updates status and button label back to Pause
+            # /resume moves panel to bottom with Playing status and Pause label
             await bot.resume.callback(FakeInteraction(guild, text_channel, voice_channel))
-            self.assertIn("Playing", panel_msg.embed.description)
-            self.assertEqual(get_buttons_by_id(panel_msg.view)["music:pause"].label, "Pause")
+            self.assertTrue(paused_panel.deleted)
+            resumed_panel = bot.panel_messages[guild.id]
+            self.assertEqual(len(text_channel.live_messages), 1)
+            self.assertIs(text_channel.live_messages[-1], resumed_panel)
+            self.assertIn("Playing", resumed_panel.embed.description)
+            self.assertEqual(get_buttons_by_id(resumed_panel.view)["music:pause"].label, "Pause")
 
-            # /skip updates existing panel to Song 2 without creating a duplicate
+            # /skip moves panel to bottom showing Song 2 (old panel deleted)
             await bot.skip.callback(FakeInteraction(guild, text_channel, voice_channel))
-            self.assertEqual(len(text_channel.sent_messages), 1)
-            self.assertEqual(panel_msg.embed.title, "Song 2")
+            self.assertTrue(resumed_panel.deleted)
+            skipped_panel = bot.panel_messages[guild.id]
+            self.assertEqual(len(text_channel.live_messages), 1)
+            self.assertIs(text_channel.live_messages[-1], skipped_panel)
+            self.assertEqual(skipped_panel.embed.title, "Song 2")
 
-            # /previous updates existing panel back to Song 1
+            # /previous moves panel to bottom showing Song 1 (old panel deleted)
             await bot.previous.callback(FakeInteraction(guild, text_channel, voice_channel))
-            self.assertEqual(len(text_channel.sent_messages), 1)
-            self.assertEqual(panel_msg.embed.title, "Song 1")
+            self.assertTrue(skipped_panel.deleted)
+            prev_panel = bot.panel_messages[guild.id]
+            self.assertEqual(len(text_channel.live_messages), 1)
+            self.assertIs(text_channel.live_messages[-1], prev_panel)
+            self.assertEqual(prev_panel.embed.title, "Song 1")
 
-            # /panel reuses existing panel and replies ephemerally
+            # /panel reuses existing panel in place and replies ephemerally
             panel_cmd = FakeInteraction(guild, text_channel, voice_channel)
             await bot.panel.callback(panel_cmd)
-            self.assertEqual(len(text_channel.sent_messages), 1)
+            self.assertFalse(prev_panel.deleted)
+            self.assertIs(bot.panel_messages[guild.id], prev_panel)
+            self.assertEqual(len(text_channel.live_messages), 1)
             self.assertEqual(len(panel_cmd.response.messages), 1)
             self.assertTrue(panel_cmd.response.messages[0]["ephemeral"])
             self.assertIn("already available", panel_cmd.response.messages[0]["content"])
 
-            # /stop updates existing panel to Nothing Playing and disables playback buttons
+            # /stop updates existing panel in place (does NOT repost a new panel)
+            sent_before_stop = len(text_channel.sent_messages)
             await bot.stop.callback(FakeInteraction(guild, text_channel, voice_channel))
-            self.assertEqual(len(text_channel.sent_messages), 1)
-            self.assertEqual(panel_msg.embed.title, "Nothing Playing")
-            buttons = get_buttons_by_id(panel_msg.view)
+            self.assertEqual(len(text_channel.sent_messages), sent_before_stop)
+            self.assertFalse(prev_panel.deleted)
+            self.assertEqual(prev_panel.embed.title, "Nothing Playing")
+            buttons = get_buttons_by_id(prev_panel.view)
             self.assertTrue(buttons["music:pause"].disabled)
             self.assertTrue(buttons["music:skip"].disabled)
             self.assertTrue(buttons["music:previous"].disabled)
@@ -706,6 +752,79 @@ class PanelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(stale_view.is_finished())
         self.assertEqual(len(text_channel.sent_messages), 1)
         self.assertIs(bot.panel_messages[guild.id], text_channel.sent_messages[0])
+
+    async def test_errors_and_queue_finished_do_not_show_or_repost_panel(self) -> None:
+        """Errors and queue-finished/stopped events must not post a new panel."""
+        guild = FakeGuild(125)
+        text_channel = FakeTextChannel(225, guild)
+        voice_channel = FakeVoiceChannel(325, "Music", guild)
+
+        # Invalid URL error -> no panel created
+        bad_play = FakeInteraction(guild, text_channel, voice_channel)
+        await bot.play.callback(bad_play, "https://example.com/not-supported")
+        self.assertEqual(len(text_channel.sent_messages), 0)
+        self.assertNotIn(guild.id, bot.panel_messages)
+
+        # yt-dlp error -> no panel created
+        with patch.object(bot, "extract_audio_info", side_effect=ValueError("bad stream")):
+            err_play = FakeInteraction(guild, text_channel, voice_channel)
+            await bot.play.callback(err_play, "https://www.youtube.com/watch?v=broken")
+        self.assertEqual(len(text_channel.sent_messages), 0)
+        self.assertNotIn(guild.id, bot.panel_messages)
+
+        # Start a valid song so one panel exists.
+        fake_info = {"url": "https://stream/ok", "title": "Valid Song", "thumbnail": None}
+        with (
+            patch.object(bot, "extract_audio_info", return_value=fake_info),
+            patch.object(bot.discord, "FFmpegPCMAudio", return_value=object()),
+        ):
+            await bot.play.callback(
+                FakeInteraction(guild, text_channel, voice_channel),
+                "https://www.youtube.com/watch?v=ok1",
+            )
+        self.assertEqual(len(text_channel.sent_messages), 1)
+        active_panel = bot.panel_messages[guild.id]
+
+        # Error while a song is playing does not repost the panel below the error.
+        bad_play2 = FakeInteraction(guild, text_channel, voice_channel)
+        await bot.play.callback(bad_play2, "not-a-url")
+        self.assertEqual(len(text_channel.sent_messages), 1)
+        self.assertFalse(active_panel.deleted)
+
+        # Queue finishes naturally -> announces queue finished, does NOT repost a new panel.
+        finished_song = bot.current_songs[guild.id]
+        token = bot.current_playbacks[guild.id]
+        guild.voice_client.stop()
+        await bot.handle_song_finished(guild, guild.voice_client, finished_song, token, None)
+        # Only the "The queue has finished!" text message was added, not a new panel.
+        self.assertEqual(len(text_channel.sent_messages), 2)
+        self.assertIn("queue has finished", text_channel.sent_messages[-1].content)
+        self.assertIs(bot.panel_messages[guild.id], active_panel)
+        self.assertEqual(active_panel.embed.title, "Nothing Playing")
+
+    async def test_concurrent_move_to_bottom_leaves_only_one_live_panel(self) -> None:
+        """Concurrent move_to_bottom calls serialize so only one live panel remains."""
+        guild = FakeGuild(126)
+        text_channel = FakeTextChannel(226, guild, send_delay=0.03)
+        vc = await FakeVoiceChannel(326, "Music", guild).connect()
+        vc.play(object())
+        bot.current_songs[guild.id] = bot.Song(
+            url="https://www.youtube.com/watch?v=race_move",
+            channel=text_channel,
+            title="Move Race Song",
+        )
+
+        await asyncio.gather(
+            bot.update_control_panel(
+                guild, text_channel, create_if_missing=True, move_to_bottom=True
+            ),
+            bot.update_control_panel(
+                guild, text_channel, create_if_missing=True, move_to_bottom=True
+            ),
+        )
+
+        self.assertEqual(len(text_channel.live_messages), 1)
+        self.assertIs(text_channel.live_messages[0], bot.panel_messages[guild.id])
 
 
 if __name__ == "__main__":
