@@ -11,6 +11,9 @@ This file only sets up the basics for now:
 - a Now Playing embed with the four playback buttons attached is sent with
   /panel, or automatically the first time a song starts in a server; the
   embed shows the video title, thumbnail and a link while a song plays
+- /play also accepts Spotify track links: the track is looked up in the
+  Spotify Web API (needs SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in
+  .env) and the matching YouTube video is played instead
 """
 
 import asyncio
@@ -19,6 +22,7 @@ import sys
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+import aiohttp
 import discord
 import yt_dlp
 from discord import app_commands
@@ -105,6 +109,12 @@ class Song:
     channel: Messageable
     title: str | None = None
     thumbnail_url: str | None = None
+    # Set when the song came from a Spotify link. The audio always comes from
+    # the matched YouTube video; these fields only describe the Spotify track.
+    spotify_url: str | None = None
+    spotify_title: str | None = None
+    spotify_artist: str | None = None
+    spotify_album: str | None = None
 
 
 # One list of waiting songs per server, stored by the server's ID.
@@ -282,6 +292,200 @@ def extract_audio_info(url: str) -> dict:
     return info
 
 
+class SpotifyError(Exception):
+    """A Spotify link could not be turned into a playable YouTube video."""
+
+
+# Free credentials for the official Spotify Web API. They are read from .env
+# and are never printed or logged.
+SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
+SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
+
+SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_TRACK_API_URL = "https://api.spotify.com/v1/tracks/{id}"
+
+SPOTIFY_SETUP_HELP = (
+    "Spotify support needs free Spotify developer credentials. Create an app "
+    "at https://developer.spotify.com/dashboard (any name, Web API API), then "
+    "add these two lines to the .env file next to bot.py and restart the bot: "
+    "SPOTIFY_CLIENT_ID=your_client_id and SPOTIFY_CLIENT_SECRET=your_secret."
+)
+
+# How many YouTube search results to look at, and words that usually mean a
+# result is not the standard studio recording.
+YT_SEARCH_RESULTS = 5
+UNWANTED_YT_WORDS = (
+    "live",
+    "cover",
+    "remix",
+    "instrumental",
+    "karaoke",
+    "sped up",
+    "slowed",
+    "reverb",
+    "nightcore",
+    "8d audio",
+)
+
+
+def is_spotify_url(url: str) -> bool:
+    """Return True for any Spotify link or spotify: URI."""
+    if url.startswith("spotify:"):
+        return True
+
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return parsed.scheme in ("http", "https") and host == "open.spotify.com"
+
+
+def get_spotify_track_id(url: str) -> str | None:
+    """Return the track ID from a Spotify track link, or None for other links."""
+    if url.startswith("spotify:"):
+        parts = url.split(":")
+        if len(parts) >= 3 and parts[1] == "track":
+            return parts[2] or None
+        return None
+
+    path_parts = [part for part in urlparse(url).path.split("/") if part]
+    if len(path_parts) >= 2 and path_parts[0] == "track":
+        return path_parts[1] or None
+    return None
+
+
+async def fetch_spotify_track(track_id: str) -> dict:
+    """Ask the official Spotify Web API about one track.
+
+    The Client Credentials flow uses the app's own credentials (no user
+    login), which is enough for public track metadata.
+    """
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        raise SpotifyError(SPOTIFY_SETUP_HELP)
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            auth = aiohttp.BasicAuth(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET)
+            async with session.post(
+                SPOTIFY_TOKEN_URL,
+                data={"grant_type": "client_credentials"},
+                auth=auth,
+            ) as response:
+                if response.status != 200:
+                    raise SpotifyError(
+                        "Spotify rejected the credentials "
+                        f"(HTTP {response.status}). Check "
+                        "SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET."
+                    )
+                token = (await response.json()).get("access_token")
+
+            if not token:
+                raise SpotifyError("Spotify did not return an access token.")
+
+            async with session.get(
+                SPOTIFY_TRACK_API_URL.format(id=track_id),
+                headers={"Authorization": f"Bearer {token}"},
+            ) as response:
+                if response.status == 404:
+                    raise SpotifyError("That Spotify track does not exist.")
+                if response.status != 200:
+                    raise SpotifyError(
+                        f"Spotify returned an error (HTTP {response.status})."
+                    )
+                data = await response.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        raise SpotifyError(f"Could not reach Spotify: {error}") from error
+
+    return {
+        "title": data.get("name") or "Unknown title",
+        "artists": ", ".join(
+            artist.get("name") or "" for artist in data.get("artists", [])
+        ).strip(", ") or "Unknown artist",
+        "album": (data.get("album") or {}).get("name"),
+        "duration_ms": data.get("duration_ms"),
+        "spotify_url": data.get("external_urls", {}).get("spotify"),
+    }
+
+
+async def search_youtube(query: str) -> list[dict]:
+    """Search YouTube with yt-dlp and return the result entries.
+
+    Like the other yt-dlp work, this blocks, so it runs in a thread.
+    """
+    def run_search() -> list[dict]:
+        with yt_dlp.YoutubeDL(YTDL_OPTIONS) as ydl:
+            info = ydl.extract_info(f"ytsearch{YT_SEARCH_RESULTS}:{query}", download=False)
+        return list((info or {}).get("entries") or [])
+
+    return await asyncio.to_thread(run_search)
+
+
+def pick_youtube_match(entries: list[dict], duration_ms: int | None) -> dict | None:
+    """Choose the result most likely to be the official studio recording.
+
+    Results whose title mentions live, cover, remix and similar are skipped
+    when cleaner results exist. The official recording usually lasts about
+    as long as the Spotify track, so the closest duration wins.
+    """
+    candidates = [entry for entry in entries if entry and entry.get("id")]
+    if not candidates:
+        return None
+
+    clean = [
+        entry
+        for entry in candidates
+        if not any(
+            word in (entry.get("title") or "").lower()
+            for word in UNWANTED_YT_WORDS
+        )
+    ]
+    pool = clean or candidates
+
+    if duration_ms:
+        target = duration_ms / 1000
+
+        def duration_difference(entry: dict) -> float:
+            duration = entry.get("duration")
+            # Unknown durations sort after every known one.
+            return abs(duration - target) if duration else 10 ** 9
+
+        pool = sorted(pool, key=duration_difference)
+
+    return pool[0]
+
+
+async def resolve_spotify_track(spotify_url: str) -> dict:
+    """Turn a Spotify track link into a playable YouTube video.
+
+    Spotify is only a source of track metadata; the audio comes from the
+    matched YouTube video, played by the existing YouTube playback system.
+    """
+    track_id = get_spotify_track_id(spotify_url)
+    if track_id is None:
+        raise SpotifyError(
+            "Only individual Spotify track links are supported - albums, "
+            "playlists and podcasts are not."
+        )
+
+    track = await fetch_spotify_track(track_id)
+    query = f"{track['artists']} {track['title']}"
+    entries = await search_youtube(query)
+    match = pick_youtube_match(entries, track["duration_ms"])
+    if match is None:
+        raise SpotifyError(
+            f'I could not find "{track["title"]}" on YouTube. Try playing it '
+            "with a YouTube link instead."
+        )
+
+    return {
+        "youtube_url": f"https://www.youtube.com/watch?v={match['id']}",
+        "spotify_url": track["spotify_url"] or spotify_url,
+        "spotify_title": track["title"],
+        "spotify_artist": track["artists"],
+        "spotify_album": track["album"],
+    }
+
+
 async def send_channel_message(channel: Messageable, message: str) -> None:
     """Send a message, but never let a failed send break playback."""
     try:
@@ -395,7 +599,11 @@ async def handle_song_finished(
                 f"I could not play a queued song and skipped it: {next_error}",
             )
             continue
-        await ensure_control_panel(guild, next_song.channel)
+        await update_control_panel(
+            guild,
+            next_song.channel or finished_song.channel,
+            create_if_missing=True,
+        )
         return
 
     await send_channel_message(
@@ -459,13 +667,15 @@ async def queue(interaction: discord.Interaction) -> None:
     lines: list[str] = []
     if now_playing is not None:
         lines.append("**Now playing:**")
-        lines.append(f"- {now_playing.url}")
+        # Spotify-sourced songs show their Spotify link, which is what the
+        # user originally asked to play.
+        lines.append(f"- {now_playing.spotify_url or now_playing.url}")
         lines.append("")
 
     if queue_list:
         lines.append("**Up next:**")
         for idx, song in enumerate(queue_list, start=1):
-            lines.append(f"{idx}. {song.url}")
+            lines.append(f"{idx}. {song.spotify_url or song.url}")
     else:
         lines.append("The queue is empty.")
 
@@ -552,8 +762,15 @@ async def skip(interaction: discord.Interaction) -> None:
             )
             continue
 
-        await interaction.followup.send("Skipped. Playing the next queued song.")
-        await ensure_control_panel(guild, next_song.channel)
+        # The panel now shows the song that is playing, so only the skip
+        # event itself needs a reply here.
+        await interaction.followup.send("Skipped.")
+        await update_control_panel(
+            guild,
+            next_song.channel or interaction.channel,
+            create_if_missing=True,
+            interaction=interaction,
+        )
         return
 
     await interaction.followup.send(
@@ -639,7 +856,12 @@ async def previous(interaction: discord.Interaction) -> None:
             continue
 
         await interaction.followup.send("Playing the previous song.")
-        await ensure_control_panel(guild, previous_song.channel)
+        await update_control_panel(
+            guild,
+            previous_song.channel or interaction.channel,
+            create_if_missing=True,
+            interaction=interaction,
+        )
         return
 
     await interaction.followup.send(
@@ -661,11 +883,12 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         await interaction.response.send_message("`/play` only works in a server.")
         return
 
-    # Reject anything that is clearly not a YouTube link before doing any work.
-    if not is_youtube_url(url):
+    # Reject anything that is clearly not a supported link before doing work.
+    if not is_youtube_url(url) and not is_spotify_url(url):
         await interaction.response.send_message(
-            "That does not look like a YouTube link. Please paste a full video "
-            "URL, for example `https://www.youtube.com/watch?v=dQw4w9WgXcQ`."
+            "That does not look like a YouTube or Spotify link. Please paste a "
+            "full URL, for example `https://www.youtube.com/watch?v=dQw4w9WgXcQ` "
+            "or `https://open.spotify.com/track/...`."
         )
         return
 
@@ -676,6 +899,31 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         )
         return
 
+    # Spotify links cannot be played directly: the track is looked up in the
+    # Spotify Web API and replaced with the matching YouTube video first.
+    # The audio itself always comes from YouTube.
+    spotify_track: dict | None = None
+    if is_spotify_url(url):
+        # Looking up Spotify and searching YouTube takes a few seconds, so
+        # answer the command now and send the real result afterwards.
+        await interaction.response.defer()
+        try:
+            spotify_track = await resolve_spotify_track(url)
+        except (SpotifyError, yt_dlp.utils.YoutubeDLError, ValueError) as error:
+            await interaction.followup.send(
+                f"I could not play that Spotify track: {error}"
+            )
+            return
+        url = spotify_track["youtube_url"]
+
+    # Everything except youtube_url describes the Spotify track and is stored
+    # on the Song so the Now Playing embed can show it.
+    spotify_fields = {
+        key: value
+        for key, value in (spotify_track or {}).items()
+        if key != "youtube_url"
+    }
+
     # If something is already playing (or paused), add this URL to the queue
     # instead of rejecting it. Queue position 1 is the next song to play.
     voice_client = guild.voice_client
@@ -683,18 +931,20 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         voice_client.is_playing() or voice_client.is_paused()
     ):
         queue = song_queues.setdefault(guild.id, [])
-        queue.append(Song(url=url, channel=interaction.channel))
-        await interaction.response.send_message(
-            f"Added the song to the queue at position {len(queue)}.",
-            ephemeral=True,
-        )
+        queue.append(Song(url=url, channel=interaction.channel, **spotify_fields))
+        queued_reply = f"Added the song to the queue at position {len(queue)}."
+        if interaction.response.is_done():
+            await interaction.followup.send(queued_reply, ephemeral=True)
+        else:
+            await interaction.response.send_message(queued_reply, ephemeral=True)
         return
 
     channel = voice_state.channel
 
     # Fetching the audio stream takes a few seconds, so answer the command now
     # and send the real result afterwards with interaction.followup.
-    await interaction.response.defer()
+    if not interaction.response.is_done():
+        await interaction.response.defer()
 
     try:
         info = await asyncio.to_thread(extract_audio_info, url)
@@ -721,6 +971,7 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         channel=interaction.channel,
         title=info.get("title"),
         thumbnail_url=info.get("thumbnail"),
+        **spotify_fields,
     )
     try:
         start_playback(guild, voice_client, info["url"], song)
@@ -728,8 +979,13 @@ async def play(interaction: discord.Interaction, url: str) -> None:
         await interaction.followup.send(f"I could not play that audio: {error}")
         return
 
-    await interaction.followup.send("Playing the requested YouTube video.")
-    await ensure_control_panel(guild, interaction.channel)
+    await interaction.followup.send("Playing the requested URL")
+    await update_control_panel(
+        guild,
+        interaction.channel,
+        create_if_missing=True,
+        interaction=interaction,
+    )
 
 
 async def get_voice_client(
@@ -970,9 +1226,10 @@ class PlaybackControls(discord.ui.View):
         await call_playback_command(skip, interaction)
 
 
-# The bot remembers one panel message and one view per server.
+# The bot remembers one panel message, one view, and one lock per server.
 panel_messages: dict[int, discord.Message] = {}
 control_panels: dict[int, PlaybackControls] = {}
+panel_locks: dict[int, asyncio.Lock] = {}
 
 
 def build_now_playing_embed(guild: discord.Guild) -> discord.Embed:
@@ -999,7 +1256,15 @@ def build_now_playing_embed(guild: discord.Guild) -> discord.Embed:
         if len(title) > 256:
             title = title[:255] + "…"
 
-        embed = discord.Embed(title=title, url=song.url, description=status)
+        description = status
+        if song.spotify_url:
+            # The song came from Spotify: keep the track's own link visible.
+            spotify_line = f"🎵 [{song.spotify_title or 'Spotify track'}]({song.spotify_url})"
+            if song.spotify_artist:
+                spotify_line += f" — {song.spotify_artist}"
+            description += f"\n{spotify_line}"
+
+        embed = discord.Embed(title=title, url=song.url, description=description)
         embed.set_author(name="Now Playing")
         if song.thumbnail_url:
             embed.set_thumbnail(url=song.thumbnail_url)
@@ -1011,73 +1276,159 @@ def build_now_playing_embed(guild: discord.Guild) -> discord.Embed:
     )
 
 
-async def update_control_panel(guild: discord.Guild | None) -> None:
-    """Refresh a server's control panel, if that server has one.
+def get_panel_lock(guild_id: int) -> asyncio.Lock:
+    """Return the per-server lock that serializes panel updates and creation."""
+    lock = panel_locks.get(guild_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        panel_locks[guild_id] = lock
+    return lock
 
-    This is the single place that updates the panel, so the Now Playing
-    embed and the buttons always change together.
+
+def clear_control_panel(guild_id: int) -> None:
+    """Forget a server's stored panel message and stop its old button view."""
+    panel_messages.pop(guild_id, None)
+    old_view = control_panels.pop(guild_id, None)
+    if old_view is not None:
+        old_view.stop()
+
+
+def is_unrecoverable_panel_error(error: discord.HTTPException) -> bool:
+    """Return True if a stored panel message can no longer be edited.
+
+    - NotFound (404): the panel message or its channel was deleted.
+    - Forbidden (403): the bot no longer has permission to access/edit it.
+    - Invalid Webhook Token (HTTP 401 or Discord code 50027): an interaction
+      panel message expired after Discord's 15-minute webhook window.
     """
-    if guild is None:
-        return
-
-    view = control_panels.get(guild.id)
-    if view is None:
-        return
-
-    view.refresh_state(guild)
-    embed = build_now_playing_embed(guild)
-    message = panel_messages.get(guild.id)
-    if message is None:
-        return
-
-    try:
-        await message.edit(embed=embed, view=view)
-    except discord.NotFound:
-        # The panel was deleted, so forget it and allow /panel to make a new one.
-        panel_messages.pop(guild.id, None)
-        control_panels.pop(guild.id, None)
-    except discord.HTTPException as error:
-        print(f"Could not update the control panel: {error}")
+    if isinstance(error, (discord.NotFound, discord.Forbidden)):
+        return True
+    return error.status == 401 or error.code == 50027
 
 
-async def ensure_control_panel(
+async def send_control_panel_message(
     guild: discord.Guild,
     channel: Messageable | None,
-) -> None:
-    """Update a guild's panel, or create one in `channel` if there is none.
+    embed: discord.Embed,
+    view: PlaybackControls,
+    interaction: discord.Interaction | None = None,
+) -> discord.Message | None:
+    """Send a new panel message to `channel`, falling back to `interaction`.
 
-    Playback calls this whenever a new song starts. An existing panel message
-    is edited in place, so no second panel is created. If the bot forgot its
-    panel (for example after a restart) or the old message was deleted, a
-    replacement panel is sent to the channel the song was requested in.
+    Sending directly to the text channel is preferred because regular bot
+    messages can be edited indefinitely. If the bot cannot send directly to
+    that channel (for example missing Send Messages permission), falling back
+    to the active slash-command interaction still delivers the panel.
     """
-    view = control_panels.get(guild.id)
-    if view is not None and guild.id in panel_messages:
-        await update_control_panel(guild)
 
-        # If the panel survived the update, we are done. If its message was
-        # deleted, update_control_panel forgot it and we send a new one below.
-        if guild.id in control_panels:
-            return
+    # Never post a guild's panel into a channel belonging to another guild.
+    channel_guild = getattr(channel, "guild", None)
+    if channel is not None and (
+        channel_guild is None or channel_guild.id == guild.id
+    ):
+        try:
+            return await channel.send(content, embed=embed, view=view)
+        except discord.HTTPException as error:
+            print(f"Could not send a new control panel to the channel: {error}")
 
-    if channel is None:
-        return
+    if interaction is None:
+        return None
 
-    view = PlaybackControls(guild.id)
-    view.refresh_state(guild)
+    interaction_guild = getattr(interaction, "guild", None)
+    if interaction_guild is not None and interaction_guild.id != guild.id:
+        return None
+
     try:
-        message = await channel.send(
-            "Use these buttons to control playback.",
-            embed=build_now_playing_embed(guild),
+        if interaction.response.is_done():
+            return await interaction.followup.send(
+                content,
+                embed=embed,
+                view=view,
+                wait=True,
+            )
+        await interaction.response.send_message(
+            content,
+            embed=embed,
             view=view,
         )
+        return await interaction.original_response()
     except discord.HTTPException as error:
-        print(f"Could not send a new control panel: {error}")
-        return
+        print(f"Could not send a new control panel via interaction: {error}")
+        return None
 
-    panel_messages[guild.id] = message
-    control_panels[guild.id] = view
-    bot.add_view(view, message_id=message.id)
+
+async def update_control_panel(
+    guild: discord.Guild | None,
+    channel: Messageable | None = None,
+    *,
+    create_if_missing: bool = False,
+    interaction: discord.Interaction | None = None,
+) -> str:
+    """Edit a server's control panel in place, or create one when requested.
+
+    This is the single panel lifecycle function used by playback events and
+    `/panel`. A per-server lock keeps concurrent playback events from creating
+    duplicate panels, and deleted, inaccessible, or expired panel messages are
+    cleared so a replacement can be created cleanly.
+
+    Returns one of: `"updated"`, `"created"`, or `"none"`.
+    """
+    if guild is None:
+        return "none"
+
+    async with get_panel_lock(guild.id):
+        view = control_panels.get(guild.id)
+        message = panel_messages.get(guild.id)
+
+        # If only half of the stored panel state exists, discard it so we do
+        # not treat a broken reference as an active panel.
+        if (view is None) != (message is None):
+            clear_control_panel(guild.id)
+            view = None
+            message = None
+
+        if view is not None and message is not None:
+            view.refresh_state(guild)
+            embed = build_now_playing_embed(guild)
+            try:
+                await message.edit(embed=embed, view=view)
+            except discord.HTTPException as error:
+                if is_unrecoverable_panel_error(error):
+                    clear_control_panel(guild.id)
+                else:
+                    print(f"Could not update the control panel: {error}")
+                    return "none"
+            else:
+                return "updated"
+
+        if not create_if_missing:
+            return "none"
+
+        target_channel = channel
+        if target_channel is None:
+            current_song = current_songs.get(guild.id)
+            if current_song is not None:
+                target_channel = current_song.channel
+
+        view = PlaybackControls(guild.id)
+        view.refresh_state(guild)
+        embed = build_now_playing_embed(guild)
+
+        message = await send_control_panel_message(
+            guild,
+            target_channel,
+            embed,
+            view,
+            interaction=interaction,
+        )
+        if message is None:
+            view.stop()
+            return "none"
+
+        panel_messages[guild.id] = message
+        control_panels[guild.id] = view
+        bot.add_view(view, message_id=message.id)
+        return "created"
 
 
 async def call_playback_command(
@@ -1104,47 +1455,33 @@ async def panel(interaction: discord.Interaction) -> None:
         )
         return
 
-    view = control_panels.get(guild.id)
-    message = panel_messages.get(guild.id)
-    if view is not None and message is not None:
-        # There is already one panel for this server, so refresh it instead of
-        # creating a second one.
-        view.refresh_state(guild)
-        embed = build_now_playing_embed(guild)
-        try:
-            await message.edit(embed=embed, view=view)
-        except discord.NotFound:
-            # The panel message was deleted, so forget it and fall through to
-            # create a fresh panel below.
-            panel_messages.pop(guild.id, None)
-            control_panels.pop(guild.id, None)
-        except discord.HTTPException as error:
-            print(f"Could not reuse the existing control panel: {error}")
-            return
-        else:
-            await interaction.response.send_message(
-                "The playback controls are already available above.",
-                ephemeral=True,
-            )
-            return
-
-    view = PlaybackControls(guild.id)
-    view.refresh_state(guild)
-    await interaction.response.send_message(
-        "Use these buttons to control playback.",
-        embed=build_now_playing_embed(guild),
-        view=view,
+    status = await update_control_panel(
+        guild,
+        interaction.channel,
+        create_if_missing=True,
+        interaction=interaction,
     )
 
-    try:
-        message = await interaction.original_response()
-    except discord.HTTPException as error:
-        print(f"Could not remember the new control panel: {error}")
+    # If the panel itself was sent as the interaction response (fallback when
+    # channel.send is unavailable), the interaction is already answered.
+    if interaction.response.is_done():
         return
 
-    panel_messages[guild.id] = message
-    control_panels[guild.id] = view
-    bot.add_view(view, message_id=message.id)
+    if status == "updated":
+        await interaction.response.send_message(
+            "The playback controls are already available above.",
+            ephemeral=True,
+        )
+    elif status == "created":
+        await interaction.response.send_message(
+            "Playback controls created.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            "I could not show the playback controls right now.",
+            ephemeral=True,
+        )
 
 
 if __name__ == "__main__":
